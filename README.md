@@ -1,0 +1,289 @@
+# Boilerplate Hider
+
+A Binary Ninja plugin that hides compiler-inserted boilerplate from High Level IL:
+MSVC `/GS` stack cookies, GCC/Clang stack-protector canaries, Control Flow Guard
+check calls and stack probes. It registers a render layer, so the database and the
+analysis are never changed. Only the displayed lines are filtered. Switch the
+layer off and everything is visible again.
+
+```
+before                                            after
+void* fsbase                                      /* Boilerplate Hider: 6 statements hidden (GCC_STACK_PROTECTOR) */
+int64_t rsi = *(fsbase + 0x28)                    char var_58
+char var_58                                       char var_55
+char var_55                                       uint64_t result = zx.q(__stpcpy_chk(...) ...)
+uint64_t result = zx.q(__stpcpy_chk(...) ...)     return result
+*(fsbase + 0x28)
+if (rsi == *(fsbase + 0x28))
+    return result
+__stack_chk_fail()
+noreturn
+```
+
+(A GCC 15 `-O2 -fstack-protector-strong` function as Binary Ninja 6.0 renders it.
+The summary line is optional, see `boilerplateHider.markers`.)
+
+## What is hidden
+
+| Pattern | Hidden statements | Recognised names (with `_`, `@N`, `__imp_`, `.refptr.`, `@GLIBC_x` and PPC64 `.plt_call.` decorations) |
+|---|---|---|
+| `MSVC_GS` | `x = __security_cookie ^ <frame address>` and copies of `x`; `__security_check_cookie(...)`; `__report_gsfailure(...)` (also as a tail call) or `__fastfail(2)` / `trap(0x29)` with its `noreturn` and the cookie comparison guarding it; declarations only those statements use (`void var_88`) | `__security_cookie`, `__security_check_cookie`, `__report_gsfailure`, `__fastfail`; the 32-bit EH epilogs `__SEH_epilog4_GS` and `__EH_epilog3_GS` |
+| `GCC_STACK_PROTECTOR` | canary loads, copies and stand-alone re-reads (`*(fsbase + 0x28)`); the canary comparison; `__stack_chk_fail()` with its `noreturn` (or `breakpoint` / `undefined`), also as a guarded tail call; declarations only those statements use (`void* fsbase`, `int32_t r13`) | `__stack_chk_guard`, `__guard_local` (OpenBSD), `__ref_stack_chk_guard` (x86-64 Linux kernel, per CPU); the TLS slots `fs:0x28`, `gs:0x28`, `gs:0x14` (`*(fsbase + 0x28)`), `tpidr_el0+0x28` (AArch64 Android/bionic, also through `_ReadMSR(tpidr_el0)` / `_ReadStatusReg(tpidr_el0)`), `r13-0x7010` (PPC64), `r2-0x7008` (PPC32), `g7+0x28` / `g7+0x14` (SPARC); `__stack_chk_fail`, `__stack_chk_fail_local`, `__stack_smash_handler` |
+| `CFG` | calls of the Control Flow Guard check routines | `_guard_check_icall`, `_guard_check_icall_nop`, `__guard_check_icall_fptr`, `__guard_xfg_check_icall_fptr`, `__os_arm64x_check_icall`, `__os_arm64x_check_icall_cfg` (ARM64EC) |
+| `CHKSTK` | stand-alone stack-probe calls, and an `if` that only guards one | `__chkstk`, `_chkstk`, `___chkstk_ms`, `___chkstk_darwin`, `__chkstk_arm64ec`, `_alloca_probe`, `_alloca_probe_8`, `_alloca_probe_16`, `__probestack`, `__rust_probestack`, `__morestack` (GCC split stacks) |
+| `MSVC_EH_PROLOG` (off by default) | the 32-bit EH/SEH prolog helper calls. They set up the cookie *and* the exception-handling frame | `__SEH_prolog4_GS`, `__EH_prolog3_GS`, `__EH_prolog3_catch_GS`, `__EH_prolog3_GS_align`, `__EH_prolog3_catch_GS_align` |
+| `MSVC_RTC` (off by default) | the `/RTC` stack-frame checks of debug builds | `_RTC_CheckEsp`, `_RTC_CheckStackVars`, `_RTC_CheckStackVars2` |
+
+A statement is hidden only when it is entirely boilerplate: a call of one of the
+routines above with side-effect-free arguments, or an assignment whose value is
+built only from the cookie/canary, variables holding it, frame addresses and
+constants. The frame XOR accepts `&var`, `&__saved_ebp`, `&__return_addr` and the
+`rsp`/`rbp`/`esp`/`ebp`/`sp`/`fp`/`x29` registers. Names must start with an
+underscore after the decorations are stripped, so a user function called `chkstk` is
+never touched.
+
+MinGW's `__alloca` (and `_alloca`) is deliberately not a stack probe. It is libgcc's
+alias of `___chkstk` that probes the pages *and* moves the stack pointer by a
+run-time size, and older GCC calls it both for large frames and for the program's
+own `alloca(n)`, whose result is the new stack pointer rather than a return value.
+A stand-alone `__alloca()` may therefore be a real dynamic allocation, so it stays.
+(MSVC's `_alloca(n)` becomes `_alloca_probe_16`, whose result the program reads,
+so that call stays visible anyway.)
+
+**TLS canary slots** count only where they can be canaries: on targets that use
+them and in functions that have a stack-protector failure path (a named failure
+routine or an unnamed one inferred as described below, either way one that a canary
+comparison leads to). Windows and UEFI targets
+never use them (MSVC and clang-cl use `__security_cookie`, MinGW and Cygwin the
+global `__stack_chk_guard`), so in a PE, COFF or TE file, or under a `windows` or
+`efi` platform, `*(gsbase + 0x28)`, which reads the TEB/KPCR, is always left alone.
+
+**Folded canary checks.** In the most common shape the comparison guards the real
+return:
+
+```
+if (rsi == *(fsbase + 0x28))
+    return result
+__stack_chk_fail()
+noreturn
+```
+
+The `if` cannot be hidden whole, because it contains real code. When its condition
+only compares canary or cookie values and the other path is only the failure, the
+`if` (and its `else`) is hidden and the code it guarded moves one indentation level
+up. The same applies to `if (ok) { ... } else { fail }` and
+`if (bad) { fail } else { ... }`. A branch that could fall through into the failure
+is never folded.
+
+**Only canary checks are hidden.** A failure call (named or not) is hidden only
+where a comparison of canary or cookie values (a saved copy with the live value)
+leads to it: inside an `if` with such a condition, on the failure side of a folded
+check, or after a label that such an `if` jumps to. An `if` around a failure call is
+hidden only under such a condition. `if (r == 0) { __stack_chk_fail(); noreturn }`
+is an ordinary abort path of the program, so the `if` stays, and with it the call
+(an `if` body never becomes empty). The same holds for the inverted form
+`if (r != 0) return r; __stack_chk_fail(); noreturn`, for a failure call at the top
+level after real code, and for a second failure call next to a real canary check:
+each stays visible. The same holds for `__report_gsfailure(r)`, `__fastfail(2)` and
+the unnamed routines below.
+
+**Without names.** In a stripped binary `__stack_chk_fail` is just `sub_41b740`. A
+call of a `sub_...` routine without arguments followed by `noreturn` counts as the
+failure call when a canary comparison guards it (`__stack_chk_fail` takes no
+arguments, so `sub_140001000(0x1234)` never does). Likewise
+`sub_140001010(rax_1 ^ &var_88)`, a call with nothing but the cookie value XOR the
+frame address, counts as `__security_check_cookie`. The reports name such routines
+under **Hints** so you can rename them.
+
+**Labels.** `if (bad) goto label; ... label: __stack_chk_fail(); noreturn` is one
+failure block: the `if`, the `goto`, the label and the failure call are hidden
+together. A `goto` from real code to such a label stays (also when it is the whole
+body of an `if` whose condition is not a canary check), and so do the label and the
+failure after it.
+
+Calls through the CFG dispatch routines (`_guard_dispatch_icall`,
+`_guard_dispatch_icall_nop`, `__guard_dispatch_icall_fptr`,
+`__guard_xfg_dispatch_icall_fptr`, `_guard_xfg_dispatch_icall_nop`,
+`__guard_xfg_table_dispatch_icall_fptr`, `__os_arm64x_dispatch_icall`,
+`__os_arm64x_dispatch_icall_cfg`) perform the program's real indirect call. They are
+reported by the commands below but are never hidden.
+
+## What stays visible
+
+Hiding never leaves a misleading listing. A recognised statement stays visible when:
+
+- **real code may read its value.** The plugin follows the function's structure
+  (`if`/`else`, loops and their back edges, `switch`, `goto` and labels) to decide
+  which definitions of a variable can reach a visible read. In `UdfIs8dot3Name` the
+  cookie lands in `result`, which the function later returns on one path.
+  `uint64_t result = __security_cookie ^ &var_68` therefore stays, while the copy
+  `result_1 = result` and the check disappear. A definition that is overwritten on
+  every path before the read (`rax = *(fsbase + 0x28); rbx = rax; rax = foo();
+  bar(rax)`) does not count, so that canary load is hidden with its check. That
+  includes an overwrite in both branches of an `if`/`else`. When an overwrite
+  happens on one path only, inside a loop the read precedes, or a `goto` can jump
+  past it (from outside, out of a branch, or through an indirect `jump(...)`), the
+  definition stays. When Binary Ninja gives a `void` function the canary difference
+  as its return value (`return rsi - *(fsbase + 0x28)`), the canary load stays for
+  the same reason.
+- **it is control flow.** `return __security_check_cookie(...)`, loops, every `if`
+  that contains real code and cannot be folded, and tail calls stay, together with the
+  definitions they read. A failure tail call (`return __stack_chk_fail() __tailcall`)
+  is hidden only together with the check guarding it.
+- **hiding it would empty a block.** An `if`, `else` or loop body never becomes empty,
+  and neither does the function body.
+- **lines that render together** cannot be split. An `if` and its `else`, a `do` and
+  its closing `while`, and a call and the `noreturn`, `breakpoint`, `trap` or
+  `undefined` after it are shown or hidden together.
+- **a visible `goto` jumps to it**, or it is the failure after a label that stays
+  visible.
+- **its function is a runtime routine itself.** The bodies of `__security_check_cookie`,
+  `__GSHandlerCheck*`, `__stack_chk_fail`, `_guard_check_icall`, `__chkstk`,
+  `_except_handler4`, `ValidateLocalCookies`, `__SEH_prolog4_GS`, `_RTC_*` and similar
+  are left alone.
+- **its function has more statements than `boilerplateHider.maxStatements`.**
+
+The function report names the reason for each recognised statement that stayed
+(column **Why kept**). A statement the parser cannot analyse (nested deeper than
+the parser's limits) is assumed to read every variable and to overwrite none. For
+statements longer than 2 KiB the plugin asks Binary Ninja which variables they read,
+so such a statement no longer keeps every definition of the function visible.
+
+## Where it applies
+
+The render layer `Boilerplate Hider` is enabled by default. To switch it off for a
+view, open the view's options menu (the menu button at the right end of the view
+header) and untick **Render Layers > Boilerplate Hider**. It filters:
+
+- HLIL and pseudo-language (for example Pseudo C) bodies in linear view. The code of
+  a folded check moves one indentation level up; its braces disappear with the `if`.
+  By default one summary line at the top says how many statements were hidden and
+  which patterns hid them (`/* Boilerplate Hider: 6 statements hidden
+  (GCC_STACK_PROTECTOR) */`). The setting `boilerplateHider.markers` can instead put
+  one comment line such as `/* 2 boilerplate statements hidden (MSVC_GS) */` in
+  place of each run of hidden lines (`per run`), or leave no trace at all (`off`).
+  With a marker mode other than `off`, a skipped function starts with a note saying
+  why.
+- HLIL and pseudo-language graphs. Hidden lines are dropped (or marked per run)
+  within each block; with the per-function summary the entry block starts with it.
+  A block whose lines would all disappear is removed from the graph when that keeps
+  the graph connected: a leaf such as the `__stack_chk_fail(); noreturn` block goes
+  with the edge leading to it, and a block with a single successor is bypassed (its
+  incoming edges lead to that successor). A predecessor left with one edge gets an
+  unconditional edge, because its condition was hidden. The flow-graph API cannot
+  delete a single node or edge, so the plugin rebuilds the node list
+  (`FlowGraph.clear` and `append`) with copies of the kept blocks. The entry block,
+  a block without predecessors and a block whose removal would leave a predecessor
+  without any edge keep one `/* boilerplate hidden */` line instead. With markers
+  `per run` no block is removed: each keeps its marker line. Graphs of an outdated
+  HLIL are left unchanged.
+
+SSA forms, MLIL, LLIL and disassembly are never changed, so they are the quickest
+way to see the raw statements (or switch the layer off). The layer only uses HLIL
+that already exists and never triggers analysis.
+
+Results are cached per function (bounded by the number of statements held) and
+recomputed when the function's HLIL or the settings change. The parsed statements
+of recently shown functions are cached separately, so a changed setting only re-runs
+the recognizers. In the UI, a function with more than 1500 HLIL instructions is
+analysed on a background thread: its lines are shown unchanged (with
+`Boilerplate Hider: analysing this function...` when markers are on) until the
+result is ready, and then the view is repainted. When the UI closes a file, its cached
+results and queued work are dropped, and an analysis still running for it discards
+its result. Without the UI (headless scripts) the analysis
+runs in place. The layer reads the settings at most once per second per view, so a
+changed setting shows up at the next repaint after that; scroll or click into the
+view if it does not refresh by itself. If the running Binary Ninja has no
+render-layer API, the plugin logs a warning and the commands below still work.
+
+## Commands
+
+All of them are under **Plugins > Boilerplate Hider** and run as background tasks.
+Errors (for example a function without HLIL, or a file that cannot be written) are
+shown in a message box.
+
+| Command | Effect |
+|---|---|
+| Report Current Function | Markdown report of the current function: the enabled patterns, every hidden statement with a clickable address, pattern and role, what was recognised but kept visible and why, folded checks and hints. Says why nothing was found or why the function was skipped |
+| Show Cleaned HLIL | Plain-text listing of the current function's HLIL statements with the boilerplate removed (useful without the render layer). For a skipped function the header says why and what to do (for example which setting raises the statement limit); its statements are listed unchanged and in full |
+| Scan All Functions | Summary over every function: hidden statements per pattern, the affected functions (clickable), skipped functions with the reason, failed ones and hints. Generates HLIL where needed and can be cancelled |
+| Scan All Functions and Export JSON... | Runs the same scan and saves it as JSON (format `boilerplate-hider-scan`, version 2). A message box shows the file and the totals, and says if the scan was cancelled (the file is then marked `truncated`) |
+| Apply Runtime Prototypes... | **Changes the database.** Lists the functions and imports named `__security_check_cookie`, `__report_gsfailure`, `__stack_chk_fail`, `__stack_chk_fail_local`, `__stack_smash_handler`, `_guard_check_icall` or `_guard_check_icall_nop` whose type keeps the boilerplate visible (a return value, or "can return" for a failure routine), asks for confirmation and then sets the return type to `void` and marks the failure routines as not returning, as one undo step. An import or external symbol without a function object (a call through `__imp___stack_chk_fail`, an ELF extern) is corrected through the function type of its data variable (a pointer stays a pointer); one without a function type is not offered, because its parameters are unknown. Changes Binary Ninja rejects are listed. Binary Ninja then re-analyses the callers; for example MinGW's `return void_fn(__stack_chk_fail()) __tailcall` becomes `__stack_chk_fail(); noreturn`, which can be hidden |
+
+The JSON can be read back and validated from Python with
+`boilerplate_hider.core.report.scan_from_json` (version 1 files are accepted too).
+
+## Settings
+
+Settings live under **Boilerplate Hider** and can be set globally or per binary
+(resource scope).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `boilerplateHider.msvcGs` | true | Hide MSVC `/GS` stack cookies (`MSVC_GS`) |
+| `boilerplateHider.gccStackProtector` | true | Hide the GCC/Clang stack protector (`GCC_STACK_PROTECTOR`) |
+| `boilerplateHider.cfg` | true | Hide CFG check calls (`CFG`) |
+| `boilerplateHider.chkstk` | true | Hide stack probes (`CHKSTK`) |
+| `boilerplateHider.msvcEhProlog` | false | Hide the 32-bit EH/SEH prolog helpers with `/GS` (`MSVC_EH_PROLOG`) |
+| `boilerplateHider.msvcRtc` | false | Hide the `/RTC` stack-frame checks (`MSVC_RTC`) |
+| `boilerplateHider.markers` | "per function" | How hidden lines are marked: `off`, `per run` (one comment line per run of hidden lines) or `per function` (one summary line per function). It replaces the boolean `boilerplateHider.showMarkers` of earlier versions, whose stored value is no longer read |
+| `boilerplateHider.maxStatements` | 20000 | Functions with more HLIL statements are shown unchanged and reported as skipped (100 to 200000) |
+
+## Limitations
+
+- Recognition relies on symbol names, or on the exact place of an unnamed routine
+  next to a canary check. Binary Ninja names `__security_cookie`,
+  `__security_check_cookie` and the CFG pointers from PDBs, the PE load-config
+  directory, imports or signatures. A binary without any of them hides nothing.
+- Only the statement shapes described above are recognised. A canary or cookie that
+  the compiler mixes into other computations stays visible.
+- When Binary Ninja does not know that a failure routine never returns, it merges the
+  failure into the following code (`return void_fn(__stack_chk_fail()) __tailcall`).
+  Nothing is hidden there until **Apply Runtime Prototypes...** fixes the type.
+- The patterns were checked against HLIL that Binary Ninja 6.0 produced for MSVC-built
+  Windows 11 binaries (the kernel drivers `udfs.sys` and `ntoskrnl.exe`, and
+  `findstr.exe` for x86 and x64 with `__alloca_probe`, `__chkstk` and the fastcall
+  `@__security_check_cookie@4`), the stack-protector example in Binary Ninja's
+  documentation, and purpose-built binaries from GCC 15 (Linux x86-64 `-O2`/`-O0`/
+  static stripped, i386, AArch64, PPC64), MinGW-w64 13 and Clang 21 (Android AArch64,
+  `x86_64`/`i686-pc-windows-msvc`); see `tests/fixtures/README.md`.
+- In Binary Ninja 6.0's HLIL of 32-bit MSVC code the `___guard_check_icall_fptr`
+  calls do not appear at all (seen in the Windows 11 x86 `cmd.exe`), so `CFG` has
+  nothing to hide there; the indirect call itself stays.
+- Binary Ninja 6.0 inlines the 32-bit `__SEH_prolog4_GS` / `__SEH_epilog4_GS`
+  helpers into their callers (seen in the x86 `findstr.exe`), so such a view has no
+  helper call to hide; the inlined cookie computation follows the `MSVC_GS` rules
+  (it stays where the program takes the address of the slot it is stored in), and
+  the exception-handling frame setup stays. The call shapes of the 32-bit EH/SEH
+  helpers (`__SEH_epilog4_GS()`, `__EH_prolog3_GS(...)`), ARM64 and ARM64EC MSVC
+  code (`__os_arm64x_check_icall`, `__chkstk_arm64ec`), XFG check calls, the
+  OpenBSD, PPC32, SPARC and kernel per-CPU guard shapes are covered only by
+  constructed test cases written in the same notation; no binary with them was at
+  hand.
+- The fold, the markers and the indentation change work on the lines Binary Ninja
+  hands to the render layer. The indentation step is measured from the folded `if`
+  and its first line; when it cannot be measured the lines keep their indentation.
+
+## Development
+
+The plugin needs only the Python standard library (3.10 or later). The analysis lives
+in `boilerplate_hider/core` and has no Binary Ninja imports. `bn_adapter.py` converts
+HLIL into core statements and rewrites the lines and graphs, `plugin.py` registers
+everything (and, only inside the UI, the background analysis and the file-close
+notification).
+
+```
+python -m pytest tests/
+python -m pytest tests/ --cov --cov-report=term-missing   # needs pytest-cov
+```
+
+The tests run against a stand-in `binaryninja` package in `tests/fake_binaryninja`.
+`tests/test_bn_api_conformance.py` parses a local Binary Ninja installation, if one
+is found, to check that the API the plugin uses exists and that the stand-in's
+signatures and enum values match. It never imports that installation.
+`tests/vectors.py` holds the known-answer cases; `tools/capture_vectors.py` prints
+new ones from a binary open in Binary Ninja (run it from the scripting console).
+
+## License
+
+MIT, Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).

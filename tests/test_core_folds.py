@@ -189,7 +189,7 @@ def test_children_runs_and_terminators():
     assert ctx.following_run(6) == [7, 8]
     assert ctx.following_run(2) == [3, 5], "stops at the first terminator"
     assert ctx.ends_in([7, 8], set()) and not ctx.ends_in([], set()) and not ctx.ends_in([7], set())
-    assert ctx.falls_through(-1) is False or True  # the top level is not a statement; must not raise
+    assert ctx.falls_through(-1) is False, "the top level ends with the noreturn at position 8"
     assert ctx.label_positions("label_401200") == (6,) and ctx.gotos_to("label_401200") == (4,)
     assert ctx.label_positions("missing") == () and ctx.failure_labels({7, 8}) == {4, 6}
     assert ctx.else_of(0) == -1 and ctx.else_of(3) == -1
@@ -290,7 +290,7 @@ def test_recognizer_analyze_reports_unwrapped_reasons_and_notes():
     assert result.notes and "sub_41b740" in result.notes[0] and "__stack_chk_fail" in result.notes[0]
     dispatch = CfgRecognizer().analyze(statements(vector("cfg dispatch").rows))
     assert dispatch.reasons == {1: REASON_DISPATCH}
-    kept = MsvcGsRecognizer().analyze(statements(vectors.UDF_IS_8DOT3_NAME.rows))
+    kept = MsvcGsRecognizer().analyze(statements(vectors.GS_COOKIE_REUSED.rows))
     assert kept.reasons[1] == context_module.REASON_VALUE_READ
 
 
@@ -409,7 +409,7 @@ def test_analysis_carries_unwrapped_reasons_and_notes():
     stripped = vector("gcc x86-64 static stripped")
     analysis = HiderEngine().analyze_detailed(statements(stripped.rows))
     assert analysis.unwrapped == {6} and analysis.notes and analysis.reasons == {}
-    kept = HiderEngine().analyze_detailed(statements(vectors.UDF_IS_8DOT3_NAME.rows))
+    kept = HiderEngine().analyze_detailed(statements(vectors.GS_COOKIE_REUSED.rows))
     assert kept.reasons == {0: context_module.REASON_DECLARATION, 1: context_module.REASON_VALUE_READ}
     combined = HiderEngine().analyze_detailed(statements(vector("msvc and cfg in one branch").rows))
     assert combined.reasons[3] == context_module.REASON_EMPTY_BLOCK, "revealed only when both patterns run"
@@ -424,7 +424,7 @@ def test_analysis_carries_unwrapped_reasons_and_notes():
      ("reasons", {"1": 5}), ("reasons", {"1" * 20: "r"}), ("unwrapped", [-1])],
 )
 def test_analysis_from_dict_rejects_bad_new_fields(key, value):
-    data = HiderEngine().analyze_detailed(statements(vectors.UDF_QUICK_GROW_SESSION.rows)).to_dict()
+    data = HiderEngine().analyze_detailed(statements(vectors.GS_BASIC.rows)).to_dict()
     data[key] = value
     with pytest.raises(ParseError):
         Analysis.from_dict(data)

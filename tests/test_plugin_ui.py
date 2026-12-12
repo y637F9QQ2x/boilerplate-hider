@@ -170,11 +170,11 @@ def test_marker_setting_values(monkeypatch):
     plugin.register()
     assert plugin.marker_mode() == "per function"
     for value in ("off", "per run", "per function"):
-        bn.Settings().set_string("boilerplateHider.markers", value)
+        bn.Settings().set_string("boilerplate_hider.markers", value)
         assert plugin.marker_mode() == value
-    bn.Settings().set_string("boilerplateHider.markers", "sometimes")
+    bn.Settings().set_string("boilerplate_hider.markers", "sometimes")
     assert plugin.marker_mode() == "per function", "an unknown value falls back to the default"
-    schema = bn.Settings._schema["boilerplateHider.markers"]
+    schema = bn.Settings._schema["boilerplate_hider.markers"]
     assert schema["enum"] == ["off", "per run", "per function"] and len(schema["enumDescriptions"]) == 3
 
 

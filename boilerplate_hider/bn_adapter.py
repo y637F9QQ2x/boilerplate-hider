@@ -11,7 +11,8 @@
   around them was folded away (:class:`RenderPlan`).
 * :class:`AnalysisCache` keeps recent results per function; an entry is
   reused only while the function's HLIL object is unchanged.  Its size is
-  bounded by entries *and* by the number of statements it holds.  Parsed
+  bounded by entries *and* by the size of the cached results (a render plan
+  weighs what it holds, a parsed function its statements).  Parsed
   functions are cached separately, so a changed setting only re-runs the
   recognizers.  :func:`forget_view` drops everything of a closed view.
 * :class:`BackgroundAnalyzer` analyses large functions on a worker thread;
@@ -38,9 +39,9 @@ from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequ
 import binaryninja as bn
 
 from .core.context import FunctionContext
-from .core.engine import SKIP_RUNTIME, SKIP_TOO_LARGE, Analysis, HiderEngine
-from .core.errors import HiderError, ParseError
-from .core.models import MAX_REFS, MAX_STATEMENT_TEXT, Statement
+from .core.engine import SKIP_RUNTIME, SKIP_TOO_COMPLEX, SKIP_TOO_LARGE, Analysis, HiderEngine
+from .core.errors import HiderError, LimitExceeded, ParseError
+from .core.models import MAX_DEPTH, MAX_REFS, MAX_STATEMENT_TEXT, Statement
 from .core.names import (
     CFG_CHECK_SYMBOLS,
     GS_CHECK_SYMBOLS,
@@ -48,8 +49,9 @@ from .core.names import (
     MAX_TARGET_CHARS,
     STACK_FAIL_SYMBOLS,
     canonical,
+    is_unconditional_routine,
 )
-from .core.report import FunctionReport, ScanReport, explain_skip, function_report, render_listing
+from .core.report import MAX_SETTING_KEY, FunctionReport, ScanReport, explain_skip, function_report, render_listing
 
 __all__ = [
     "LOGGER_NAME",
@@ -70,6 +72,8 @@ __all__ = [
     "BackgroundAnalyzer",
     "statements_from_hlil",
     "prepare_hlil",
+    "distrusted_routines",
+    "MAX_RUNTIME_ROUTINE_BYTES",
     "analyze_hlil",
     "analyze_prepared",
     "analyze_function",
@@ -113,6 +117,12 @@ MAX_FORGOTTEN_VIEWS = 1024
 MAX_LOGGED_ERRORS = 32
 # Statements this long may defeat the text parser; ask BN which variables they use.
 KNOWN_VARS_THRESHOLD = 2048
+# A function of the binary that carries the name of a routine hidden by name alone
+# (__security_check_cookie, the CFG checks, stack probes, the EH/SEH prolog helpers,
+# the /RTC checks) but is larger than this is not that routine: calls to it stay
+# visible.  The real routines are a few dozen to a few hundred bytes.
+MAX_RUNTIME_ROUTINE_BYTES = 0x400
+MAX_CODE_TARGETS = 64  # called routines checked per function
 
 MARKERS_OFF = "off"
 MARKERS_PER_RUN = "per run"
@@ -180,8 +190,12 @@ def _symbol_token_types() -> FrozenSet[Any]:
     return _token_types(_SYMBOL_TOKEN_TYPES)
 
 
-def _render(node: Any, symbol_types: FrozenSet[Any]) -> Tuple[str, List[str]]:
-    """Text of ``node``'s tokens and the names of the symbols among them."""
+def _render(node: Any, symbol_types: FrozenSet[Any], code_targets: Optional[Dict[str, int]] = None) -> Tuple[str, List[str]]:
+    """Text of ``node``'s tokens and the names of the symbols among them.
+
+    With ``code_targets``, the address of each code symbol named like a
+    routine that is hidden by name alone is recorded there (name -> address).
+    """
     if node is None:
         return "", []
     tokens = getattr(node, "tokens", None) or []
@@ -200,7 +214,20 @@ def _render(node: Any, symbol_types: FrozenSet[Any]) -> Tuple[str, List[str]]:
         if getattr(token, "type", None) in symbol_types and text and text not in seen and len(refs) < MAX_REFS:
             seen.add(text)
             refs.append(text[:4096])
+            if code_targets is not None:
+                _record_code_target(token, text, code_targets)
     return "".join(parts), refs
+
+
+def _record_code_target(token: Any, text: str, code_targets: Dict[str, int]) -> None:
+    if text in code_targets or len(code_targets) >= MAX_CODE_TARGETS:
+        return
+    kind = getattr(getattr(token, "type", None), "name", None)
+    value = getattr(token, "value", None)
+    if kind != "CodeSymbolToken" or not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        return
+    if is_unconditional_routine(text):
+        code_targets[text] = value
 
 
 def _variable_names(variables: Any) -> Optional[List[str]]:
@@ -271,6 +298,7 @@ class HlilStatements:
     statements: List[Statement]
     instructions: List[Optional[int]]
     truncated: bool = False
+    code_targets: Dict[str, int] = field(default_factory=dict)
 
 
 def statements_from_hlil(hlil: Any, max_statements: int = DEFAULT_MAX_STATEMENTS) -> HlilStatements:
@@ -285,22 +313,32 @@ def statements_from_hlil(hlil: Any, max_statements: int = DEFAULT_MAX_STATEMENTS
     if root is None:
         return HlilStatements(statements, instructions)
     symbol_types = _symbol_token_types()
+    code_targets: Dict[str, int] = {}
     budget = max(16, 8 * max_statements)
     stack: List[Tuple[Any, ...]] = [("visit", root, 0)]
 
     def emit(node: Any, kind: str, text: str, refs: List[str], depth: int, known: bool = False) -> None:
         if len(statements) >= max_statements:
             raise _Truncated()
+        if depth > MAX_DEPTH:
+            # clamping would turn the deeper statements into siblings of their
+            # parent and change the structure the core reasons about
+            raise LimitExceeded("HLIL nesting deeper than %d levels" % MAX_DEPTH)
+        if len(text) > MAX_STATEMENT_TEXT:
+            # a header ("if (", "for (", "case ") around expressions _render already
+            # capped; text this long is beyond the parser's limit, so the core treats
+            # the statement as opaque (it reads everything and is never an if)
+            text = text[:MAX_STATEMENT_TEXT]
         reads, writes = _known_vars(node, text) if known else (None, None)
         try:
-            statement = Statement(len(statements), text, kind, refs, min(depth, 10_000), _address_of(node), reads, writes)
-        except ParseError:  # an operation name the core does not accept: keep the text, drop the kind
-            statement = Statement(len(statements), text, "", refs, min(depth, 10_000), _address_of(node), reads, writes)
+            statement = Statement(len(statements), text, kind, refs, depth, _address_of(node), reads, writes)
+        except ParseError:  # the kind (an operation name the core does not accept): keep the text, drop the kind
+            statement = Statement(len(statements), text, "", refs, depth, _address_of(node), reads, writes)
         statements.append(statement)
         instructions.append(_instr_index_of(node))
 
     def header(node: Any, kind: str, prefix: str, expression: Any, depth: int, suffix: str = ")") -> None:
-        text, refs = _render(expression, symbol_types)
+        text, refs = _render(expression, symbol_types, code_targets)
         emit(node, kind, prefix + text + suffix, refs, depth)
 
     try:
@@ -342,7 +380,7 @@ def statements_from_hlil(hlil: Any, max_statements: int = DEFAULT_MAX_STATEMENTS
                 parts = []
                 refs: List[str] = []
                 for part in (getattr(node, "init", None), node.condition, getattr(node, "update", None)):
-                    text, part_refs = ("", []) if _is_nop(part) else _render(part, symbol_types)
+                    text, part_refs = ("", []) if _is_nop(part) else _render(part, symbol_types, code_targets)
                     parts.append(text)
                     refs.extend(ref for ref in part_refs if ref not in refs)
                 emit(node, op, "for (" + "; ".join(parts) + ")", refs[:MAX_REFS], depth)
@@ -356,7 +394,7 @@ def statements_from_hlil(hlil: Any, max_statements: int = DEFAULT_MAX_STATEMENTS
                 cases = list(getattr(node, "cases", None) or [])
                 stack.extend(("visit", case, depth + 1) for case in reversed(cases))
             elif op == "HLIL_CASE":
-                values = [_render(value, symbol_types) for value in (getattr(node, "values", None) or [])]
+                values = [_render(value, symbol_types, code_targets) for value in (getattr(node, "values", None) or [])]
                 refs = []
                 for _text, value_refs in values:
                     refs.extend(ref for ref in value_refs if ref not in refs)
@@ -365,11 +403,11 @@ def statements_from_hlil(hlil: Any, max_statements: int = DEFAULT_MAX_STATEMENTS
             elif op == "HLIL_NOP":
                 continue
             else:
-                text, refs = _render(node, symbol_types)
+                text, refs = _render(node, symbol_types, code_targets)
                 emit(node, op, text, refs, depth, known=True)
     except _Truncated:
-        return HlilStatements(statements, instructions, True)
-    return HlilStatements(statements, instructions)
+        return HlilStatements(statements, instructions, True, code_targets)
+    return HlilStatements(statements, instructions, False, code_targets)
 
 
 # --------------------------------------------------------------------------
@@ -420,9 +458,10 @@ class RenderPlan:
     (their guard was folded away).  ``guards``: hidden instruction of each
     folded guard -> its own ``dedent`` level.  ``patterns``: hidden
     instruction -> pattern name.  ``statements``: the function's statement
-    count (the cache weight).  ``skipped``: why the function was not
+    count.  ``skipped``: why the function was not
     analysed (``""`` otherwise).  ``pending``: the analysis is still running
-    on the background worker (nothing is hidden yet).
+    on the background worker (nothing is hidden yet).  :meth:`weight` is its
+    cache weight.
     """
 
     hidden: FrozenSet[int] = frozenset()
@@ -432,6 +471,10 @@ class RenderPlan:
     statements: int = 0
     skipped: str = ""
     pending: bool = False
+
+    def weight(self) -> int:
+        """Cache weight: the data the plan holds.  A skipped or truncated plan weighs 1."""
+        return 1 + len(self.hidden) + len(self.dedent) + len(self.guards) + len(self.patterns)
 
     def pattern_names(self) -> List[str]:
         """Patterns of the hidden instructions, in instruction order, each once."""
@@ -544,12 +587,57 @@ def prepare_hlil(
     collected = statements_from_hlil(hlil, max_statements)
     if collected.truncated:
         return PreparedFunction(collected.statements, collected.instructions, True, max_statements)
-    context = engine.prepare(collected.statements, platform=_target_text(platform), view_type=_target_text(view_type))
+    context = engine.prepare(
+        collected.statements,
+        platform=_target_text(platform),
+        view_type=_target_text(view_type),
+        distrusted=distrusted_routines(hlil, collected.code_targets),
+    )
     return PreparedFunction(collected.statements, collected.instructions, False, max_statements, context)
 
 
+def _function_size(function: Any) -> Optional[int]:
+    """Bytes of ``function`` (its basic blocks), or ``None`` when Binary Ninja cannot say."""
+    size = getattr(function, "total_bytes", None)
+    if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
+        return size
+    return None
+
+
+def distrusted_routines(hlil: Any, code_targets: Dict[str, int]) -> FrozenSet[str]:
+    """Called names that look like runtime routines but are large functions of this binary.
+
+    ``code_targets`` maps a called name to the address its code symbol token
+    points at (from :func:`statements_from_hlil`).  A target without a function
+    (an import, an external symbol) or without a known size is trusted.
+    """
+    if not code_targets:
+        return frozenset()
+    try:
+        view = getattr(getattr(hlil, "source_function", None), "view", None)
+        get_function_at = getattr(view, "get_function_at", None)
+    except Exception:
+        return frozenset()
+    if not callable(get_function_at):
+        return frozenset()
+    distrusted = set()
+    for name, address in list(code_targets.items())[:MAX_CODE_TARGETS]:
+        try:
+            size = _function_size(get_function_at(address))
+        except Exception:
+            continue
+        if size is not None and size > MAX_RUNTIME_ROUTINE_BYTES:
+            distrusted.add(name)
+    return frozenset(distrusted)
+
+
 def analyze_prepared(prepared: PreparedFunction, engine: HiderEngine, function_name: str = "") -> FunctionAnalysis:
-    """Run ``engine`` on a :class:`PreparedFunction`.  Truncated functions hide nothing."""
+    """Run ``engine`` on a :class:`PreparedFunction`.
+
+    Truncated functions hide nothing, and neither does a function the core
+    finds too complex to analyse within its work budget (skip reason
+    :data:`~.core.engine.SKIP_TOO_COMPLEX`).
+    """
     name = function_name[:4096] if isinstance(function_name, str) else ""
     if prepared.truncated or prepared.context is None:
         analysis = Analysis(
@@ -557,7 +645,13 @@ def analyze_prepared(prepared: PreparedFunction, engine: HiderEngine, function_n
         )
         plan = RenderPlan(statements=len(prepared.statements), skipped=analysis.skipped)
         return FunctionAnalysis(prepared.statements, prepared.instructions, analysis, frozenset(), True, plan)
-    analysis = engine.analyze_context(prepared.context, name)
+    try:
+        analysis = engine.analyze_context(prepared.context, name)
+    except LimitExceeded:
+        # the work budget ran out: show the function unchanged (the plan is cached like any other)
+        analysis = Analysis(len(prepared.statements), frozenset(), (), engine.enabled_names(), SKIP_TOO_COMPLEX)
+        plan = RenderPlan(statements=len(prepared.statements), skipped=SKIP_TOO_COMPLEX)
+        return FunctionAnalysis(prepared.statements, prepared.instructions, analysis, frozenset(), False, plan)
     hidden = _hidden_instructions(prepared.statements, prepared.instructions, analysis.hidden)
     plan = build_plan(prepared.statements, prepared.instructions, analysis, hidden)
     return FunctionAnalysis(prepared.statements, prepared.instructions, analysis, hidden, False, plan)
@@ -843,10 +937,22 @@ def _compute_plan(
     prepared_key = plan_key[:2] + (max_statements,) + target
     prepared = prepared_cache.lookup(prepared_key, hlil)
     if prepared is None:
-        prepared = prepare_hlil(hlil, engine, max_statements, *target)
+        try:
+            prepared = prepare_hlil(hlil, engine, max_statements, *target)
+        except LimitExceeded as exc:
+            # e.g. nesting deeper than the core accepts: nothing is hidden, and the
+            # result is cached so the next repaint does not walk the HLIL again
+            plan = RenderPlan(statements=1, skipped=str(exc)[:256])
+            cache.store(plan_key, hlil, plan, plan.weight(), epochs[0])
+            log_once(
+                "%s: %s not analysed (%s); lines left unchanged" % (LAYER_NAME, _function_label(function), exc)
+            )
+            return plan
         prepared_cache.store(prepared_key, hlil, prepared, len(prepared.statements), epochs[1])
     plan = analyze_prepared(prepared, engine, str(getattr(function, "name", ""))).plan
-    cache.store(plan_key, hlil, plan, plan.statements, epochs[0])
+    # weighed by the data the plan holds: a skipped or truncated plan holds none, so
+    # a few large visible functions cannot keep evicting each other (and be re-queued)
+    cache.store(plan_key, hlil, plan, plan.weight(), epochs[0])
     return plan
 
 
@@ -1003,7 +1109,9 @@ def skip_marker_text(reason: str) -> str:
         detail = "this is a compiler runtime routine"
     elif reason == SKIP_TOO_LARGE or reason.startswith("more than "):
         size = reason if reason.startswith("more than ") else "too many statements"
-        detail = "%s; see the setting boilerplateHider.maxStatements" % size
+        detail = "%s; see the setting %s" % (size, MAX_SETTING_KEY)
+    elif reason == SKIP_TOO_COMPLEX:
+        detail = "this function is too complex to analyse"
     else:
         detail = reason
     return "/* Boilerplate Hider: not applied (%s) */" % detail
@@ -1265,13 +1373,19 @@ def _prune_graph(emptied: Sequence[bool], edges: Dict[int, List[Tuple[int, Any, 
     condition was hidden.
     """
     removed: Set[int] = set()
+    # target -> sources with an edge to it, kept in step with ``edges`` (built once,
+    # so finding a node's predecessors does not scan every edge list)
+    preds: Dict[int, Set[int]] = {}
+    for source, targets in edges.items():
+        for edge in targets:
+            preds.setdefault(edge[0], set()).add(source)
     changed = True
     while changed:
         changed = False
         for node in range(1, len(emptied)):
             if node in removed or not emptied[node]:
                 continue
-            sources = [source for source in edges if source not in removed and any(edge[0] == node for edge in edges[source])]
+            sources = sorted(source for source in preds.get(node, ()) if source not in removed and source in edges)
             if not sources or node in sources:
                 continue  # an entry, an unreachable node, or a loop on itself
             outgoing = edges.get(node, [])
@@ -1280,6 +1394,7 @@ def _prune_graph(emptied: Sequence[bool], edges: Dict[int, List[Tuple[int, Any, 
                     continue  # a predecessor would be left without any edge
                 for source in sources:
                     edges[source] = [edge for edge in edges[source] if edge[0] != node]
+                preds.pop(node, None)
             elif len(outgoing) == 1:
                 target = outgoing[0][0]
                 for source in sources:
@@ -1289,6 +1404,10 @@ def _prune_graph(emptied: Sequence[bool], edges: Dict[int, List[Tuple[int, Any, 
                         if all(other[0] != edge[0] for other in redirected):
                             redirected.append(edge)
                     edges[source] = redirected
+                incoming = preds.setdefault(target, set())
+                incoming.update(sources)
+                incoming.discard(node)
+                preds.pop(node, None)
             else:
                 continue
             removed.add(node)

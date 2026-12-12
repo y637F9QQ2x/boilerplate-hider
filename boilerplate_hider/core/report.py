@@ -3,7 +3,8 @@
 The JSON written by :func:`scan_to_json` can be read back with
 :func:`scan_from_json`, which validates the whole document and raises
 :class:`~.errors.ParseError` on anything unexpected.  Version 1 documents
-(written by earlier releases) are still accepted.
+(the earlier layout, whose totals lack ``functions_analysed`` and
+``functions_skipped_runtime``) are accepted too.
 """
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
-from .engine import SKIP_RUNTIME, SKIP_TOO_LARGE, Analysis
+from .engine import SKIP_RUNTIME, SKIP_TOO_COMPLEX, SKIP_TOO_LARGE, Analysis
 from .errors import ParseError
 from .jsonio import DEFAULT_MAX_BYTES, dumps, loads_bounded
 from .models import MAX_ADDRESS, MAX_DEPTH, MAX_INDEX, Statement, _check_int, _check_keys, _check_str
@@ -43,7 +44,7 @@ MAX_FUNCTIONS = 10_000_000
 MAX_NOTES = 10_000
 MARKDOWN_TEXT_LIMIT = 160
 LINK_PREFIX = "binaryninja://?expr="
-MAX_SETTING_KEY = "boilerplateHider.maxStatements"
+MAX_SETTING_KEY = "boilerplate_hider.maxStatements"
 
 NOTHING_FOUND_HINT = (
     "Recognition relies on symbol names such as __security_cookie, __security_check_cookie and "
@@ -422,16 +423,24 @@ def _cell(text: str, limit: int = MARKDOWN_TEXT_LIMIT) -> str:
 
 
 def _plain(text: str) -> str:
+    """Plugin-generated text on one line, safe inside a table cell."""
     return " ".join(text.split()).replace("|", "\\|")
+
+
+def _escape(text: str) -> str:
+    """Text from the binary (function and file names, errors naming them) on one line, with
+    every Markdown character that could start a link, HTML, emphasis or code backslash-escaped."""
+    flat = " ".join(text.split())
+    for ch in "\\`*_[]<>|":  # the backslash first
+        flat = flat.replace(ch, "\\" + ch)
+    return flat
 
 
 def _link_text(text: str, limit: int = 80) -> str:
     flat = " ".join(text.split())
     if len(flat) > limit:
         flat = flat[: limit - 3] + "..."
-    for ch in "\\`*_[]<>|":
-        flat = flat.replace(ch, "\\" + ch)
-    return flat
+    return _escape(flat)
 
 
 def _function_cell(name: str, address: Optional[int]) -> str:
@@ -452,6 +461,8 @@ def explain_skip(reason: str) -> str:
         limit = reason[len("more than "):].split(" ")[0] if reason.startswith("more than ") else ""
         size = "more than %s HLIL statements" % limit if limit.isdigit() else "too many HLIL statements"
         return "it has %s; raise the limit with the setting %s (Settings > Boilerplate Hider)" % (size, MAX_SETTING_KEY)
+    if reason == SKIP_TOO_COMPLEX:
+        return "it is too complex to analyse within the plugin's work limit, so nothing is hidden"
     return reason
 
 
@@ -468,13 +479,13 @@ def _patterns_line(patterns: Sequence[str]) -> str:
 
 def render_function_markdown(report: FunctionReport, title: str = "") -> str:
     """Markdown description of what is hidden in one function and why."""
-    lines = ["# " + _plain(title or ("Boilerplate Hider: " + report.name)), ""]
+    lines = ["# " + _escape(title or ("Boilerplate Hider: " + report.name)), ""]
     lines.append("Function `%s` at %s." % (_plain(report.name).replace("`", "'"), address_link(report.address)))
     lines.append("")
     if report.patterns:
         lines.extend([_patterns_line(report.patterns), ""])
     if report.error:
-        lines.extend(["Not analysed: " + _plain(report.error), ""])
+        lines.extend(["Not analysed: " + _escape(report.error), ""])
         return "\n".join(lines)
     if report.skipped:
         lines.extend(["Not analysed: " + _plain(explain_skip(report.skipped)) + ".", ""])
@@ -555,7 +566,7 @@ def render_listing(statements: Sequence[Statement], hidden: Iterable[int], heade
 def render_scan_markdown(report: ScanReport, title: str = "", max_rows: int = 500) -> str:
     """Markdown summary of a whole-binary scan."""
     totals = report.totals()
-    lines = ["# " + _plain(title or ("Boilerplate Hider scan: " + report.binary)), ""]
+    lines = ["# " + _escape(title or ("Boilerplate Hider scan: " + report.binary)), ""]
     lines.extend([_patterns_line(report.patterns), ""])
     lines.append(
         "Functions scanned: %d (analysed: %d, skipped: %d, failed: %d) - with hidden statements: %d - "
@@ -622,7 +633,7 @@ def render_scan_markdown(report: ScanReport, title: str = "", max_rows: int = 50
     if problems:
         lines.extend(["## Not analysed", ""])
         for function in problems[:rows]:
-            lines.append("- %s %s: %s" % (_function_cell(function.name, function.address), address_link(function.address), _plain(function.error)))
+            lines.append("- %s %s: %s" % (_function_cell(function.name, function.address), address_link(function.address), _escape(function.error)))
         if len(problems) > rows:
             lines.append("- %d more" % (len(problems) - rows))
         lines.append("")

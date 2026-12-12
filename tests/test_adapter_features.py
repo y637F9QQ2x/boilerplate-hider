@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 
 import pytest
 
@@ -29,6 +30,7 @@ from boilerplate_hider.bn_adapter import (
 )
 from boilerplate_hider.core.engine import HiderEngine
 from boilerplate_hider.core.errors import ParseError
+from boilerplate_hider.core.models import Statement
 
 TT = bn.InstructionTextTokenType
 BT = bn.BranchType
@@ -109,7 +111,7 @@ def test_summary_sits_above_the_first_kept_line():
 
 
 def test_skip_notes_appear_with_every_marker_mode():
-    view, runtime = make(vectors.GS_HANDLER_CHECK_COMMON.rows, "__GSHandlerCheckCommon")
+    view, runtime = make(vectors.GS_RUNTIME_ROUTINE.rows, "__GSHandlerCheckCommon")
     lines = linear_lines(runtime.hlil_if_available, runtime)
     for mode in ("per run", "per function"):
         shown = rendered(filter_body_lines(runtime, lines, provider(markers=mode), AnalysisCache()))
@@ -305,7 +307,9 @@ def test_background_queue_runs_newest_first_and_never_twice():
     background = BackgroundAnalyzer(lambda: None, max_pending=2)
     assert background.request(("a", 1), lambda: release.wait(10))
     started = threading.Event()
+    deadline = time.monotonic() + 10
     while background.pending() != 1 or not background._running:  # wait until "a" runs
+        assert time.monotonic() < deadline, "worker did not start"
         started.wait(0.001)
     assert background.request(("a", 1), lambda: order.append("again")) is False, "already running"
     assert background.request(("b", 1), lambda: order.append("b"))
@@ -433,6 +437,39 @@ def test_a_failing_job_of_a_closed_view_caches_nothing(monkeypatch):
     release.set()
     assert background.wait(10)
     assert len(plans) == 0, "the failure marker of a closed view is not cached either"
+
+
+def test_plan_weight_counts_the_data_it_holds():
+    assert RenderPlan(statements=150_000, skipped="more than 150000 statements").weight() == 1
+    plan = RenderPlan(hidden=frozenset({1, 2}), dedent={3: 1}, guards={1: 0}, patterns={1: "MSVC_GS", 2: "MSVC_GS"}, statements=99)
+    assert plan.weight() == 1 + 2 + 1 + 1 + 2
+
+
+def test_skipped_plans_of_large_functions_do_not_evict_each_other(monkeypatch):
+    """With a high statement limit, skipped plans once weighed the limit each: three visible
+    functions evicted each other and were analysed again on every repaint."""
+    many = [Statement(0, "work()")] * 150_000
+
+    def truncated(hlil, engine, max_statements=bn_adapter.DEFAULT_MAX_STATEMENTS, platform="", view_type=""):
+        return bn_adapter.PreparedFunction(many, [None] * len(many), True, max_statements)
+
+    monkeypatch.setattr(bn_adapter, "prepare_hlil", truncated)
+    view = bn.BinaryView(b"\x00" * 16, filename="/tmp/large.elf")
+    functions = [make(VALUE_RET.rows, "f%d" % number, 0x401000 + 0x100 * number, view)[1] for number in range(3)]
+
+    def large(view):
+        return HiderEngine(), 150_000, RenderOptions()
+
+    cache = AnalysisCache()
+    for function in functions:
+        plan = render_plan(function, large, cache, None, AnalysisCache())[1]
+        assert plan.skipped == "more than 150000 statements" and plan.hidden == frozenset()
+    assert len(cache) == 3 and cache.weight == 3, "each skipped plan weighs 1"
+    background = BackgroundAnalyzer(lambda: None, sync_limit=0)
+    for function in functions:
+        plan = render_plan(function, large, cache, background, AnalysisCache())[1]
+        assert plan.skipped and not plan.pending, "a cache hit"
+    assert background.pending() == 0, "nothing was queued again"
 
 
 def test_cache_epochs():
@@ -633,3 +670,86 @@ def test_per_run_markers_keep_every_block():
         (["return result"], []),
         (["/* 2 boilerplate statements hidden (GCC_STACK_PROTECTOR) */"], []),
     ]
+
+
+# --------------------------------------------------------------------------
+# a large function of the binary named like a runtime routine
+# --------------------------------------------------------------------------
+def _caller_of(name, size, target=0x140009000, symbol_kind=None):
+    """A function calling ``name(0x1000)``; the code symbol token points at a local function of ``size`` bytes."""
+    from hlil_builder import Builder
+
+    view = bn.BinaryView(b"\x00" * 16, filename="C:/samples/sample.exe")
+    if size is not None:
+        routine = bn.Function(view, target, name)
+        routine.total_bytes = size
+        view.add_function_object(routine)
+    builder = Builder()
+    call = builder.stmt(bn.HighLevelILOperation.HLIL_CALL, "%s(0x1000)" % name, [name])
+    for token in call.tokens:
+        if token.text == name:
+            token.value = target
+            if symbol_kind is not None:
+                token.type = symbol_kind
+    function = bn.Function(view, 0x140001000, "caller")
+    builder.finish(
+        [builder.stmt(bn.HighLevelILOperation.HLIL_CALL, "work(arg1)", ["work"]), call, builder.stmt(bn.HighLevelILOperation.HLIL_RET, "return 0")],
+        function,
+    )
+    view.add_function_object(function)
+    return view, function
+
+
+def test_a_large_local_function_named_like_a_probe_is_not_trusted():
+    limit = bn_adapter.MAX_RUNTIME_ROUTINE_BYTES
+    view, function = _caller_of("__chkstk", limit + 1)
+    result = bn_adapter.analyze_function(function, HiderEngine())
+    assert result.analysis.hidden == frozenset(), "the call stays visible"
+    assert any("__chkstk is a routine of this binary" in note for note in result.analysis.notes)
+    report = bn_adapter.build_function_report(function, HiderEngine())
+    assert report.hidden_count == 0 and any("__chkstk" in note for note in report.notes)
+    view, function = _caller_of("__chkstk", limit)
+    assert bn_adapter.analyze_function(function, HiderEngine()).analysis.hidden == {1}, "a routine-sized body is trusted"
+
+
+def test_imports_and_unknown_targets_are_trusted_by_name():
+    view, function = _caller_of("__chkstk", None)  # no function at the target: an import or extern
+    assert bn_adapter.analyze_function(function, HiderEngine()).analysis.hidden == {1}
+    view, function = _caller_of("__chkstk", 0x5000, symbol_kind=TT.ImportToken)  # only code symbols are looked up
+    assert bn_adapter.analyze_function(function, HiderEngine()).analysis.hidden == {1}
+    view, function = _caller_of("__chkstk", 0x5000)
+    view.get_function_at = None  # a view without the lookup
+    assert bn_adapter.analyze_function(function, HiderEngine()).analysis.hidden == {1}
+
+
+def test_distrust_covers_every_name_only_family_and_tolerates_odd_sizes(monkeypatch):
+    for name in ("__security_check_cookie", "_guard_check_icall", "_alloca_probe_16"):
+        view, function = _caller_of(name, 0x10000)
+        assert bn_adapter.analyze_function(function, HiderEngine()).analysis.hidden == frozenset(), name
+    view, function = _caller_of("__stack_chk_fail", 0x10000)  # failure routines are not looked up
+    assert bn_adapter.statements_from_hlil(function.hlil).code_targets == {}
+    view, function = _caller_of("__chkstk", 0x5000)
+    routine = view.get_function_at(0x140009000)
+    for size in (None, True, -1, "big"):
+        routine.total_bytes = size
+        assert bn_adapter.analyze_function(function, HiderEngine()).analysis.hidden == {1}, size
+
+    def broken(address):
+        raise RuntimeError("database closed")
+
+    view.get_function_at = broken
+    assert bn_adapter.analyze_function(function, HiderEngine()).analysis.hidden == {1}
+
+
+def test_code_targets_are_bounded():
+    from hlil_builder import Builder
+
+    builder = Builder()
+    calls = []
+    for number in range(bn_adapter.MAX_CODE_TARGETS + 5):
+        name = "__chkstk@%d" % number  # decorated spellings of one routine name
+        calls.append(builder.stmt(bn.HighLevelILOperation.HLIL_CALL, "%s()" % name, [name]))
+    collected = bn_adapter.statements_from_hlil(builder.finish(calls))
+    assert len(collected.code_targets) == bn_adapter.MAX_CODE_TARGETS
+    assert bn_adapter.distrusted_routines(object(), {}) == frozenset()
+    assert bn_adapter.distrusted_routines(object(), {"__chkstk": 1}) == frozenset()

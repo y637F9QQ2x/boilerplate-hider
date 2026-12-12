@@ -1,9 +1,12 @@
 # Captured fixtures
 
-`CAPTURED_VECTORS` in `tests/vectors.py` hold the HLIL that Binary Ninja 6.0
-(build 10905) produced for the binaries below. The binaries themselves are not
-checked in; build them again from `src/` to re-check the vectors (for example with
-`tools/capture_vectors.py`).
+`CAPTURED_VECTORS` in `tests/captured_vectors.py` hold the HLIL that Binary Ninja
+6.0 (build 10905) produced for the functions of the binaries below, which were
+compiled from this repository's own sources in `src/` (MIT, like the rest of the
+repository). Only those functions are captured, never library code. The binaries
+themselves are not checked in; build them again from `src/` to re-check the vectors
+(for example with `tools/capture_vectors.py`). `tests/PROVENANCE.md` covers every
+test data file.
 
 | Binary | Source | Command |
 |---|---|---|
@@ -35,14 +38,3 @@ Notes on what the capture showed:
   comparison and follow it with a `breakpoint`.
 - With `-cfguard` the indirect call became `(*__guard_dispatch_icall_fptr)(...)`
   inside the return value: a dispatch call, reported but never hidden.
-
-`REAL_VECTORS` also hold two functions of the Windows 11 `findstr.exe` as Binary
-Ninja 6.0 (build 10905) shows them with Microsoft's PDB: `printmessage` of the
-`SysWOW64` copy (MSVC x86: `__alloca_probe(0x300c)`, the cookie XOR
-`&__saved_ebp` and `@__security_check_cookie@4` of a reloaded register) and of the
-`System32` copy (MSVC x64: `__chkstk(0x3068)`). In the x86 `qgrep` of the same file
-Binary Ninja inlines `__SEH_prolog4_GS` and `__SEH_epilog4_GS` into the caller, so
-no call of these helpers appears in its HLIL.
-In the x86 `cmd.exe` (CFG) the `___guard_check_icall_fptr` call of
-`ComPtr::InternalRelease` does not appear in the HLIL at all; only the indirect call
-`return (*(*edx + 8))(edx)` is left (vector `msvc x86 ComPtr InternalRelease`).

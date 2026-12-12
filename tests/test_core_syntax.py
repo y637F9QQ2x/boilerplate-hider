@@ -52,13 +52,13 @@ def test_precedence_and_associativity():
 def test_unary_postfix_and_members():
     assert expr("&var_88") == Unary("&", Name("var_88"))
     assert expr("*(fsbase + 0x28)") == Unary("*", Binary("+", Name("fsbase"), Num("0x28", 0x28)))
-    assert expr("-0x989680") == Unary("-", Num("0x989680", 0x989680))
+    assert expr("-0x123400") == Unary("-", Num("0x123400", 0x123400))
     assert expr("!x") == Unary("!", Name("x"))
     assert expr("~x") == Unary("~", Name("x"))
     assert expr("i++") == Postfix("++", Name("i"))
     assert expr("--i") == Unary("--", Name("i"))
     assert expr("rcx_8.d") == Member(Name("rcx_8"), "d", False)
-    assert expr("arg2->DeviceType") == Member(Name("arg2"), "DeviceType", True)
+    assert expr("arg2->kind") == Member(Name("arg2"), "kind", True)
     assert expr("rdx[2]") == Index(Name("rdx"), Num("2", 2))
     assert expr("(*(arg1 + 0x1e0)).b") == Member(Unary("*", Binary("+", Name("arg1"), Num("0x1e0", 0x1e0))), "b", False)
     assert expr("rdx_1->__offset(0x0).b") == Member(Member(Name("rdx_1"), "__offset", True), "b", False)
@@ -76,7 +76,7 @@ def test_calls_and_bn_operators():
     # a BN operator name without arguments is an ordinary member access
     assert expr("zx.q") == Member(Name("zx"), "q", False)
     assert expr("(*__guard_check_icall_fptr)(x)") == Call(Unary("*", Name("__guard_check_icall_fptr")), (Name("x"),))
-    assert expr("f(ref DbcsName)") == Call(Name("f"), (Unary("ref", Name("DbcsName")),))
+    assert expr("f(ref name_copy)") == Call(Name("f"), (Unary("ref", Name("name_copy")),))
     assert expr("ref") == Name("ref")
 
 
@@ -121,7 +121,7 @@ def test_ternary_and_pairs():
 
 
 def test_initializers_segments_and_memory_operands():
-    assert expr("struct STRING {.Length = 0.MaximumLength = x}") == Init(frozenset({"x"}))
+    assert expr("struct TEXT {.length = 0.capacity = x}") == Init(frozenset({"x"}))
     assert expr("{0}") == Init(frozenset())
     assert expr("fs:[0x28]") == Unary("*", Binary("+", Name("fsbase"), Num("0x28", 0x28)))
     assert expr("[rsp + 8]") == Unary("*", Binary("+", Name("rsp"), Num("8", 8)))
@@ -131,7 +131,7 @@ def test_initializers_segments_and_memory_operands():
 @pytest.mark.parametrize(
     "text",
     ["", "a b", "f(", "f(a b)", "(", ")", "a +", "[a", "{a", "struct X", "x[1", "a ? b", "if", "x.(", "x->1",
-     "x.__offset(", "sizeof(", "fs:[1", "a ? b c", "__GetV3FrameOffset<struct x::y>(r)"],
+     "x.__offset(", "sizeof(", "fs:[1", "a ? b c", "__frame_offset<struct x::y>(r)"],
 )
 def test_unparseable_expressions_become_opaque(text):
     node = expr(text)
@@ -208,7 +208,7 @@ def test_var_init_and_declarations():
         ("void* fsbase", "fsbase"),
         ("uint128_t var_bc[0x8]", "var_bc"),
         ("char var_214[0x9c][2]", "var_214"),
-        ("struct NP_CONTEXT::NP_CTX* rdx_1", "rdx_1"),
+        ("struct CTX::ENTRY* rdx_1", "rdx_1"),
         ("unsigned long rsi", "rsi"),
         ("std::map<int, int> m", "m"),
         ("int32_t (* var_18)(int32_t arg1)", "var_18"),
@@ -236,23 +236,23 @@ def test_assignments():
     compound = parse_statement("i_1 -= 1")
     assert compound.dest == "i_1" and compound.op == "-=" and "i_1" in compound.reads
     assert parse_statement("result.w s>>= 4").op == "s>>="
-    partial = parse_statement("var_30.w = 0x1104")
+    partial = parse_statement("var_30.w = 0x2208")
     assert partial.form == "assign" and partial.dest is None and partial.reads == {"var_30"} and not partial.writes
-    view = parse_statement("zmm0:2.w = DestinationString.MaximumLength")
-    assert view.dest is None and {"zmm0", "zmm0:2", "DestinationString"} <= view.reads
+    view = parse_statement("zmm0:2.w = label_text.capacity")
+    assert view.dest is None and {"zmm0", "zmm0:2", "label_text"} <= view.reads
     store = parse_statement("*(arg3 + 0x668) = *(gsbase + 0x188)")
     assert store.dest is None and store.reads == {"arg3", "gsbase"}
-    cast_lhs = parse_statement("(uint16_t)var_30 = 0x1104;")
+    cast_lhs = parse_statement("(uint16_t)var_30 = 0x2208;")
     assert cast_lhs.dest is None and cast_lhs.reads == {"var_30"}
     suffix_target = parse_statement("var_48:4 = x")
     assert suffix_target.dest is None and {"var_48", "x"} <= suffix_target.reads
-    unpack = parse_statement("rax_6, rdx_3, r8_2 = RtlRaiseNoncontinuableException(&var_d8, r8_2)")
+    unpack = parse_statement("rax_6, rdx_3, r8_2 = raise_exception(&var_d8, r8_2)")
     assert unpack.form == "unpack" and unpack.writes == {"rax_6", "rdx_3", "r8_2"}
-    assert unpack.reads == {"RtlRaiseNoncontinuableException", "var_d8", "r8_2"}
+    assert unpack.reads == {"raise_exception", "var_d8", "r8_2"}
     mixed = parse_statement("*p, rax = f()")
     assert mixed.form == "unpack" and mixed.writes == {"rax"} and "p" in mixed.reads
     assert parse_statement("= x").form == "expr"
-    struct_init = parse_statement("STRING DestinationString = struct STRING {\n    .Length = 0\n    .Buffer = 0\n}")
+    struct_init = parse_statement("TEXT label_text = struct TEXT {\n    .length = 0\n    .buffer = 0\n}")
     assert struct_init.form == "var_init" and struct_init.expr == Init(frozenset())
 
 
@@ -270,10 +270,10 @@ def test_control_statements():
     assert parse_statement("default:").form == "default"
     assert parse_statement("break").form == "break"
     assert parse_statement("continue").form == "continue"
-    goto = parse_statement("goto label_140050b44")
-    assert goto.form == "goto" and goto.label == "label_140050b44" and goto.reads == frozenset()
-    label = parse_statement("label_140050b44:")
-    assert label.form == "label" and label.label == "label_140050b44"
+    goto = parse_statement("goto label_140003b44")
+    assert goto.form == "goto" and goto.label == "label_140003b44" and goto.reads == frozenset()
+    label = parse_statement("label_140003b44:")
+    assert label.form == "label" and label.label == "label_140003b44"
     assert parse_statement("if x").form == "if"
     assert parse_statement("if (a) junk").reads == {"a", "junk"}
     assert parse_statement("if (a").form == "if"
@@ -283,8 +283,8 @@ def test_returns():
     plain = parse_statement("return result")
     assert plain.form == "return" and plain.expr == Name("result") and not plain.tail
     assert parse_statement("return ").expr is None
-    tail = parse_statement("return sub_140054cc0(rax_1, arg11) __tailcall")
-    assert tail.tail and tail.expr == Call(Name("sub_140054cc0"), (Name("rax_1"), Name("arg11")))
+    tail = parse_statement("return sub_140002cc0(rax_1, arg11) __tailcall")
+    assert tail.tail and tail.expr == Call(Name("sub_140002cc0"), (Name("rax_1"), Name("arg11")))
     multiple = parse_statement("return rax, rdx")
     assert multiple.expr is None and multiple.values == (Name("rax"), Name("rdx")) and multiple.reads == {"rax", "rdx"}
     noreturn_tail = parse_statement("noreturn __report_gsfailure() __tailcall")

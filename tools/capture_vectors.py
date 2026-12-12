@@ -1,4 +1,8 @@
-"""Print known-answer rows for ``tests/vectors.py`` from a binary open in Binary Ninja.
+"""Print known-answer rows for ``tests/captured_vectors.py`` from a binary open in Binary Ninja.
+
+Capture only binaries built from sources that may be published under the
+repository's license (such as ``tests/fixtures/src``) and record them in
+``tests/fixtures/README.md`` and ``tests/PROVENANCE.md``.
 
 Run it with **File > Run Script...** while a function is selected (it prints the
 rows of ``current_function``), or import it in the scripting console::

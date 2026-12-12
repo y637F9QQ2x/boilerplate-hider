@@ -5,6 +5,7 @@ import pytest
 import vectors
 from conftest import statements
 from boilerplate_hider.core.context import FunctionContext
+from boilerplate_hider.core.engine import HiderEngine
 from boilerplate_hider.core.errors import ParseError
 from boilerplate_hider.core.models import MatchResult, Statement
 from boilerplate_hider.core.recognizers import (
@@ -14,6 +15,7 @@ from boilerplate_hider.core.recognizers import (
     GccStackProtectorRecognizer,
     MsvcGsRecognizer,
     Recognizer,
+    all_recognizers,
     builtin_recognizers,
     classify,
 )
@@ -43,8 +45,8 @@ def test_builtin_order_and_metadata():
     assert builtin_recognizers()[0] is not recognizers[0], "fresh instances every call"
 
 
-def test_match_roles_for_quick_grow_session():
-    matches = MsvcGsRecognizer().match(vector_statements(vectors.UDF_QUICK_GROW_SESSION))
+def test_match_roles_for_a_basic_gs_function():
+    matches = MsvcGsRecognizer().match(vector_statements(vectors.GS_BASIC))
     assert matches == [
         MatchResult([1], "MSVC_GS", "cookie setup", True),
         MatchResult([18], "MSVC_GS", "cookie check", True),
@@ -53,12 +55,12 @@ def test_match_roles_for_quick_grow_session():
 
 
 def test_kept_matches_are_reported():
-    matches = MsvcGsRecognizer().match(vector_statements(vectors.UDF_IS_8DOT3_NAME))
+    matches = MsvcGsRecognizer().match(vector_statements(vectors.GS_COOKIE_REUSED))
     assert MatchResult([2], "MSVC_GS", "cookie setup", True) in matches
     assert MatchResult([1], "MSVC_GS", "cookie setup", False) in matches
     assert MatchResult([0], "MSVC_GS", "declaration", False) in matches
-    assert MatchResult([44], "MSVC_GS", "cookie check", True) in matches
-    epilogue = MsvcGsRecognizer().match(vector_statements(vectors.SHARED_EPILOGUE))
+    assert MatchResult([20], "MSVC_GS", "cookie check", True) in matches
+    epilogue = MsvcGsRecognizer().match(vector_statements(vectors.GS_SHARED_EPILOGUE))
     assert epilogue == [MatchResult([0], "MSVC_GS", "cookie check", False)]
 
 
@@ -334,6 +336,70 @@ def test_cfg_check_calls(text, hidden):
 def test_probe_calls(text, hidden):
     rows = [(0, "HLIL_CALL", "work(arg1)"), (0, "", text), (0, "HLIL_RET", "return 0")]
     assert (ChkstkRecognizer().recognize(statements(rows)) == [1]) is hidden
+
+
+DISTRUST_NOTE = (
+    "__chkstk is a routine of this binary that does not look like the runtime routine it is named after, "
+    "so calls to it are not hidden"
+)
+
+
+def test_names_are_trusted_unless_the_host_distrusts_them():
+    """The core takes a runtime name at face value (see the README's Limitations).  The adapter marks
+    a large function of the binary that carries such a name as distrusted; its calls then stay."""
+    rows = [
+        (0, "HLIL_CALL", "work(arg1)", ("work",)),
+        (0, "HLIL_CALL", "__chkstk(0x1000)", ("__chkstk",)),  # a local function called __chkstk
+        (0, "HLIL_RET", "return 0", ()),
+    ]
+    stmts = statements(rows)
+    assert ChkstkRecognizer().recognize(stmts) == [1]
+    assert HiderEngine().analyze(stmts) == {1}
+    analysis = HiderEngine().analyze_detailed(stmts, distrusted=["__chkstk"])
+    assert analysis.hidden == frozenset() and analysis.matches == ()
+    assert analysis.notes == (DISTRUST_NOTE,)
+    assert ChkstkRecognizer().match(stmts, FunctionContext(stmts, distrusted={"__chkstk"})) == []
+
+
+@pytest.mark.parametrize(
+    "text, pattern",
+    [
+        ("__security_check_cookie(rax_1 ^ &var_88)", "MSVC_GS"),
+        ("@__security_check_cookie@4(entry_esi ^ &__saved_ebp)", "MSVC_GS"),
+        ("_guard_check_icall(arg1)", "CFG"),
+        ("__chkstk()", "CHKSTK"),
+        ("__SEH_prolog4_GS(&data_401000, 0x10)", "MSVC_EH_PROLOG"),
+        ("_RTC_CheckEsp()", "MSVC_RTC"),
+    ],
+)
+def test_every_name_only_family_respects_distrust(text, pattern):
+    name = text.split("(", 1)[0]
+    rows = [(0, "HLIL_CALL", "work(arg1)"), (0, "HLIL_CALL", text), (0, "HLIL_RET", "return 0")]
+    engine = HiderEngine(all_recognizers(), enabled=[pattern])
+    assert 1 in engine.analyze_detailed(statements(rows)).hidden
+    assert 1 not in engine.analyze_detailed(statements(rows), distrusted=[name]).hidden
+    assert 1 in engine.analyze_detailed(statements(rows), distrusted=["other_" + name]).hidden, "only the names given"
+
+
+def test_distrust_leaves_checked_failures_alone():
+    """Failure routines are hidden only under a canary comparison, so distrust does not apply to them."""
+    vector = vectors.SYNTHETIC_VECTORS[0]
+    analysis = HiderEngine().analyze_detailed(statements(vector.rows), distrusted=["__stack_chk_fail"])
+    assert analysis.hidden == vector.hidden and analysis.notes == ()
+
+
+@pytest.mark.parametrize("value", ["__chkstk", b"__chkstk", 5, [5], [""], ["x" * 4097], [None]])
+def test_distrusted_names_are_validated(value):
+    with pytest.raises(ParseError):
+        FunctionContext([], distrusted=value)
+
+
+def test_distrusted_names_are_bounded():
+    from boilerplate_hider.core.context import MAX_DISTRUSTED
+
+    assert len(FunctionContext([], distrusted=("n%d" % i for i in range(MAX_DISTRUSTED))).distrusted) == MAX_DISTRUSTED
+    with pytest.raises(ParseError):
+        FunctionContext([], distrusted=("n%d" % i for i in range(10**9)))  # stops reading after the limit
 
 
 def test_prefilter_skips_functions_without_needles():

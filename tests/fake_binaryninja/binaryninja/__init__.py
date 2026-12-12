@@ -459,12 +459,43 @@ class Settings:
     def keys(self) -> List[str]:
         return sorted(self._schema)
 
-    def _get(self, key: str, resource: Any) -> Any:
+    def _names(self, key: str) -> List[str]:
+        """``key`` and its ``aliases`` (deprecated keys whose stored values still apply, as in Binary Ninja)."""
+        return [key] + [alias for alias in self._schema[key].get("aliases", ()) if isinstance(alias, str)]
+
+    def _lookup(self, key: str, resource: Any, scope: Any) -> Tuple[Any, "SettingsScope"]:
+        """The value and the scope it came from; ``scope`` is the highest scope consulted.
+
+        Values are stored even for keys nobody registered (a settings file read
+        before the plugin loads), so a renamed key finds them through its aliases.
+        """
         if key not in self._schema:
             raise KeyError(key)
-        if resource is not None and (id(resource), key) in self._resource_values:
-            return self._resource_values[(id(resource), key)]
-        return self._values.get(key, self._schema[key].get("default"))
+        names = self._names(key)
+        if resource is not None and scope in (SettingsScope.SettingsAutoScope, SettingsScope.SettingsResourceScope):
+            for name in names:
+                if (id(resource), name) in self._resource_values:
+                    return self._resource_values[(id(resource), name)], SettingsScope.SettingsResourceScope
+        if scope != SettingsScope.SettingsDefaultScope:
+            for name in names:
+                if name in self._values:
+                    return self._values[name], SettingsScope.SettingsUserScope
+        return self._schema[key].get("default"), SettingsScope.SettingsDefaultScope
+
+    def _get(self, key: str, resource: Any) -> Any:
+        return self._lookup(key, resource, SettingsScope.SettingsAutoScope)[0]
+
+    def get_bool_with_scope(self, key: str, resource: Any = None, scope: Any = SettingsScope.SettingsAutoScope) -> Tuple[bool, "SettingsScope"]:
+        value, found = self._lookup(key, resource, scope)
+        return bool(value), found
+
+    def get_integer_with_scope(self, key: str, resource: Any = None, scope: Any = SettingsScope.SettingsAutoScope) -> Tuple[int, "SettingsScope"]:
+        value, found = self._lookup(key, resource, scope)
+        return int(value), found
+
+    def get_string_with_scope(self, key: str, resource: Any = None, scope: Any = SettingsScope.SettingsAutoScope) -> Tuple[str, "SettingsScope"]:
+        value, found = self._lookup(key, resource, scope)
+        return str(value), found
 
     def get_bool(self, key: str, resource: Any = None) -> bool:
         return bool(self._get(key, resource))
@@ -1073,6 +1104,7 @@ class Function:
         self._can_return = True
         self.type_changes: List[Tuple[str, Any]] = []
         self.platform: Optional[Platform] = getattr(view, "platform", None)
+        self.total_bytes = 0x40  # bytes in the function's basic blocks
         if hlil is not None:
             hlil.source_function = self
 

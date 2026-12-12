@@ -27,12 +27,19 @@ listing.  It only ever *reveals* statements again:
 
 :meth:`FunctionContext.enforce_detailed` also says why each statement was
 revealed (the ``REASON_*`` constants).
+
+The passes that could grow faster than the function (the reaching check, the
+runs after labels, the guard folds) charge a deterministic work budget of
+``WORK_BASE + WORK_PER_STATEMENT * n`` steps; when it is used up they raise
+:class:`~.errors.LimitExceeded` ("function is too complex to analyse").
+:meth:`FunctionContext.reset_work` starts a fresh budget for each analysis.
 """
 
 from __future__ import annotations
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import deque
+from itertools import islice
 from typing import Callable, Deque, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .errors import LimitExceeded, ParseError
@@ -71,6 +78,10 @@ from .syntax import (
 __all__ = [
     "FunctionContext",
     "MAX_STATEMENTS",
+    "WORK_BASE",
+    "WORK_PER_STATEMENT",
+    "MAX_DISTRUSTED",
+    "TOO_COMPLEX",
     "REASON_GROUP",
     "REASON_NESTED",
     "REASON_EMPTY_BLOCK",
@@ -130,6 +141,26 @@ def _with_known_reads(shape: Shape, statement: Statement) -> Shape:
     )
 
 MAX_STATEMENTS = 200_000
+# Work budget of one analysis: WORK_BASE + WORK_PER_STATEMENT * statements.
+WORK_BASE = 4_000_000
+WORK_PER_STATEMENT = 400
+MAX_DISTRUSTED = 4096  # names a host may mark as not being the runtime routine they are named after
+TOO_COMPLEX = "function is too complex to analyse"
+
+
+def _distrusted_names(names: Iterable[str]) -> FrozenSet[str]:
+    if isinstance(names, (str, bytes)):
+        raise ParseError("distrusted must be a collection of names, not a string")
+    try:
+        items = list(islice(iter(names), MAX_DISTRUSTED + 1))
+    except TypeError:
+        raise ParseError("distrusted must be a collection of names") from None
+    if len(items) > MAX_DISTRUSTED:
+        raise ParseError("at most %d distrusted names" % MAX_DISTRUSTED)
+    for name in items:
+        if not isinstance(name, str) or not name or len(name) > 4096:
+            raise ParseError("distrusted names must be non-empty strings of at most 4096 characters")
+    return frozenset(items)
 
 
 class FunctionContext:
@@ -138,11 +169,27 @@ class FunctionContext:
     ``tls_canaries`` says whether the target can keep a stack-protector
     canary in a thread-local slot (``fs:0x28`` ...); it is false for Windows
     and UEFI targets (see :func:`~.names.tls_canaries_used`).
+
+    ``work`` counts the steps charged since the last :meth:`reset_work` and
+    ``max_work`` is the budget; going over it raises
+    :class:`~.errors.LimitExceeded`.
+
+    ``distrusted`` holds callee names (exactly as the statements spell them)
+    that the host found not to be the runtime routine they are named after,
+    for example a large function of the binary itself called ``__chkstk``.
+    Calls to them are never hidden as runtime calls.
     """
 
-    def __init__(self, statements: Sequence[Statement], max_statements: int = MAX_STATEMENTS, tls_canaries: bool = True) -> None:
+    def __init__(
+        self,
+        statements: Sequence[Statement],
+        max_statements: int = MAX_STATEMENTS,
+        tls_canaries: bool = True,
+        distrusted: Iterable[str] = (),
+    ) -> None:
         if not isinstance(tls_canaries, bool):
             raise ParseError("tls_canaries must be a boolean")
+        self.distrusted = _distrusted_names(distrusted)
         if isinstance(statements, (str, bytes)) or not isinstance(statements, (list, tuple)):
             raise ParseError("statements must be a list of Statement objects")
         if len(statements) > max_statements:
@@ -159,6 +206,7 @@ class FunctionContext:
         self._positions = positions
         self._shapes: List[Optional[Shape]] = [None] * self.n
         self._structure: Optional[Tuple[List[int], List[int], List[int], List[int]]] = None
+        self._children: Dict[int, List[int]] = {}
         self._groups: Optional[Dict[int, Tuple[int, ...]]] = None
         self._flow: Optional[Tuple[Dict[str, Tuple[int, ...]], Dict[str, Tuple[int, ...]]]] = None
         self._labels: Optional[Tuple[Dict[str, Tuple[int, ...]], Dict[str, Tuple[int, ...]]]] = None
@@ -166,6 +214,20 @@ class FunctionContext:
         self._jumps: Optional[Tuple[List[int], bool]] = None
         self._branches: Optional[Tuple[Tuple[int, int], ...]] = None
         self.tls_canaries = tls_canaries
+        self.max_work = WORK_BASE + WORK_PER_STATEMENT * self.n
+        self.work = 0
+
+    # ------------------------------------------------------------------
+    # work budget
+    # ------------------------------------------------------------------
+    def reset_work(self) -> None:
+        """Start a fresh work budget (one per analysis of the function)."""
+        self.work = 0
+
+    def _charge(self, steps: int) -> None:
+        self.work += steps
+        if self.work > self.max_work:
+            raise LimitExceeded(TOO_COMPLEX)
 
     # ------------------------------------------------------------------
     # basic access
@@ -221,6 +283,7 @@ class FunctionContext:
             previous = [-1] * n
             stack: List[int] = []
             last_child: Dict[int, int] = {}
+            children: Dict[int, List[int]] = {}
             for position in range(n):
                 level = depth[position]
                 while stack and depth[stack[-1]] >= level:
@@ -229,7 +292,9 @@ class FunctionContext:
                 parent[position] = owner
                 previous[position] = last_child.get(owner, -1)
                 last_child[owner] = position
+                children.setdefault(owner, []).append(position)
                 stack.append(position)
+            self._children = children
             self._structure = (depth, parent, end, previous)
         return self._structure
 
@@ -314,10 +379,12 @@ class FunctionContext:
 
     def children(self, position: int) -> List[int]:
         """Positions directly nested in ``position`` (the top level for -1)."""
-        _depth, parent, _end, _previous = self._structure_data()
-        if position < 0:
-            return [item for item in range(self.n) if parent[item] == -1]
-        return [item for item in self.nested(position) if parent[item] == position]
+        return list(self._kids(position))
+
+    def _kids(self, position: int) -> Sequence[int]:
+        """Like :meth:`children`, without a copy (callers must not change it)."""
+        self._structure_data()
+        return self._children.get(-1 if position < 0 else position, ())
 
     def following_run(self, position: int) -> List[int]:
         """Next siblings of ``position`` up to and including the first terminator."""
@@ -328,6 +395,7 @@ class FunctionContext:
             if self.shape(sibling).form in TERMINATOR_FORMS:
                 break
             sibling = self.next_sibling(sibling)
+        self._charge(len(run) + 1)
         return run
 
     def ends_in(self, members: Sequence[int], failure: Set[int], allow_tail: bool = True) -> bool:
@@ -344,8 +412,21 @@ class FunctionContext:
 
     def falls_through(self, position: int) -> bool:
         """Can control leave the body of ``position`` at its end?  (True when unsure.)"""
-        kids = self.children(position)
+        kids = self._kids(position)
         return not kids or self.shape(kids[-1]).form not in TERMINATOR_FORMS
+
+    def _nested_in(self, members: Set[int]) -> bytearray:
+        """``found[p]`` is 1 when ``p`` and every statement nested in it are in ``members``.
+
+        Computed bottom-up in one pass: every statement nested in ``p`` is in
+        ``members`` exactly when ``found[c]`` holds for each child ``c``.
+        """
+        found = bytearray(self.n)
+        for position in range(self.n - 1, -1, -1):
+            if position in members and all(found[child] for child in self._kids(position)):
+                found[position] = 1
+        self._charge(self.n)
+        return found
 
     # ------------------------------------------------------------------
     # data flow
@@ -416,18 +497,18 @@ class FunctionContext:
         ``if``/``else`` never counts as one overwrite.
         """
         if self._branches is None:
+            # jumps[i]: number of gotos and indirect jumps among the first i statements
+            jumps = [0] * (self.n + 1)
+            for position in range(self.n):
+                shape = self.shape(position)
+                jump = shape.form == GOTO or self._indirect_jump(position, shape)
+                jumps[position + 1] = jumps[position] + (1 if jump else 0)
             pairs: List[Tuple[int, int]] = []
             for position in range(self.n - 1, -1, -1):
                 other = self.else_of(position)
                 if other < 0:
                     continue
-                jumps = False
-                for member in range(position + 1, self.end(other)):
-                    shape = self.shape(member)
-                    if shape.form == GOTO or self._indirect_jump(member, shape):
-                        jumps = True
-                        break
-                if not jumps:
+                if jumps[self.end(other)] == jumps[position + 1]:  # no jump in either branch
                     pairs.append((position, other))
             self._branches = tuple(pairs)
         return self._branches
@@ -504,7 +585,10 @@ class FunctionContext:
             return -1
         parent = self._structure_data()[1]
         node = position
+        steps = 1
+        found = -1
         while node >= 0:
+            steps += 1
             owner = parent[node]
             if owner < 0 or self.shape(owner).form in _SEQUENTIAL_FORMS:
                 candidates = kills.get(owner)
@@ -513,10 +597,13 @@ class FunctionContext:
                     # an if/else pair counts only once control has left its else
                     while at >= 0 and self.else_of(candidates[at]) >= node:
                         at -= 1
+                        steps += 1
                     if at >= 0:
-                        return candidates[at]
+                        found = candidates[at]
+                        break
             node = owner
-        return -1
+        self._charge(steps)
+        return found
 
     def reaching(self, position: int, name: str, candidates: Iterable[int]) -> Optional[Set[int]]:
         """Which of ``candidates`` (statements writing ``name``) may define the value ``position`` reads.
@@ -529,29 +616,64 @@ class FunctionContext:
         ``K`` (the back edge), and no label in that region is reachable by a
         jump from outside it.  ``K`` itself always reaches.
         """
+        return self._reaching_sorted(position, name, sorted(set(candidates)))
+
+    def _reaching_sorted(self, position: int, name: str, ordered: Sequence[int]) -> Optional[Set[int]]:
+        """:meth:`reaching` for candidates given as a sorted list without duplicates.
+
+        The cost does not depend on the number of candidates that are ruled
+        out: the regions are merged and the candidates inside them are found
+        by bisection.
+        """
         kill = self.dominating_kill(position, name)
         if kill < 0:
             return None
         parent = self._structure_data()[1]
         regions: List[Tuple[int, int]] = [(kill + 1, position)]
         node = position
+        steps = 1
         while node > kill:
+            steps += 1
             if self.end(node) > node + 1 and self.shape(node).form not in _BRANCH_FORMS:
                 regions.append((node, self._loop_end(node)))  # a loop: its later statements reach via the back edge
             node = parent[node]
+        self._charge(steps + len(regions))
+        # merge the regions into sorted, disjoint [low, high) ranges
+        regions.sort()
+        lows: List[int] = []
+        highs: List[int] = []
+        for low, high in regions:
+            if low >= high:
+                continue
+            if highs and low <= highs[-1]:
+                if high > highs[-1]:
+                    highs[-1] = high
+            else:
+                lows.append(low)
+                highs.append(high)
 
         def inside(item: int) -> bool:
-            return any(low <= item < high for low, high in regions)
+            at = bisect_right(lows, item) - 1
+            return at >= 0 and item < highs[at]
 
         labels, wild = self._jump_data()
-        for low, high in regions:
+        for low, high in zip(lows, highs):
             at = bisect_left(labels, low)
             while at < len(labels) and labels[at] < high:
-                label = self.shape(labels[at]).label
-                if wild or not all(inside(goto) for goto in self.gotos_to(label)):
+                if wild:
+                    return None
+                gotos = self.gotos_to(self.shape(labels[at]).label)
+                self._charge(1 + len(gotos))
+                if not all(inside(goto) for goto in gotos):
                     return None
                 at += 1
-        return {item for item in candidates if item == kill or inside(item)}
+        result: Set[int] = set()
+        at = bisect_left(ordered, kill)
+        if at < len(ordered) and ordered[at] == kill:
+            result.add(kill)
+        for low, high in zip(lows, highs):
+            result.update(ordered[bisect_left(ordered, low):bisect_left(ordered, high)])
+        return result
 
     def following_noret(self, position: int) -> int:
         """Position of the ``noreturn`` (or trap) right after ``position``, or -1."""
@@ -618,14 +740,17 @@ class FunctionContext:
         """
         hidden: Set[int] = set()
         unwrapped: Set[int] = set()
+        in_failure = self._nested_in(failure)
+        self._charge(self.n)
         for position in range(self.n):
             shape = self.shape(position)
             if shape.form != IF or not side_effect_free(shape.expr) or not accepts(position):
                 continue
-            body = list(self.nested(position))
+            body = self.nested(position)
             if not body:
                 continue
-            body_failure = all(member in failure for member in body)
+            # every nested statement is in failure exactly when every child's subtree is
+            body_failure = all(in_failure[child] for child in self._kids(position))
             other = self.else_of(position)
             if other < 0:
                 if body_failure or self.falls_through(position):
@@ -636,10 +761,10 @@ class FunctionContext:
                     hidden.update(run)
                     unwrapped.add(position)
                 continue
-            other_body = list(self.nested(other))
+            other_body = self.nested(other)
             if not other_body:
                 continue
-            other_failure = all(member in failure for member in other_body)
+            other_failure = all(in_failure[child] for child in self._kids(other))
             if other_failure and not body_failure and self.ends_in(self.children(other), failure):
                 hidden.update((position, other))
                 hidden.update(other_body)
@@ -659,16 +784,22 @@ class FunctionContext:
         """
         accepted = set(candidates)
         found: Set[int] = set()
+        # full[p]: p and every statement nested in it are accepted (computed
+        # bottom-up, so a body is checked through its children only)
+        full = bytearray(self.n)
+        self._charge(self.n)
         for position in range(self.n - 1, -1, -1):
+            kids = self._kids(position)
+            body_accepted = all(full[child] for child in kids)
             shape = self.shape(position)
-            if shape.form != IF or position in accepted:
-                continue
-            body = self.nested(position)
-            if len(body) == 0 or self.has_else(position) or not side_effect_free(shape.expr):
-                continue
-            if all(member in accepted for member in body):
+            if (
+                shape.form == IF and position not in accepted and kids and body_accepted
+                and not self.has_else(position) and side_effect_free(shape.expr)
+            ):
                 found.add(position)
                 accepted.add(position)
+            if body_accepted and position in accepted:
+                full[position] = 1
         return found
 
     # ------------------------------------------------------------------
@@ -706,13 +837,14 @@ class FunctionContext:
         done_writes: Set[str] = set()
         done_labels: Set[str] = set()
         opaque_done = False
-        # hidden statements that assign a value to each variable (declarations excluded)
-        hidden_defs: Dict[str, Set[int]] = {}
-        for position in remaining:
+        # hidden statements that assign a value to each variable (declarations
+        # excluded), as sorted lists so the reaching check can bisect them
+        hidden_defs: Dict[str, List[int]] = {}
+        for position in sorted(remaining):
             shape = self.shape(position)
             if shape.form != DECLARE:
                 for name in shape.writes:
-                    hidden_defs.setdefault(name, set()).add(position)
+                    hidden_defs.setdefault(name, []).append(position)
 
         def reveal(position: int, reason: str) -> None:
             if position in remaining:
@@ -721,10 +853,12 @@ class FunctionContext:
                 pending.append(position)
                 for name in self.writes(position):
                     found = hidden_defs.get(name)
-                    if found is not None:
-                        found.discard(position)
+                    if found:
+                        at = bisect_left(found, position)
+                        if at < len(found) and found[at] == position:
+                            del found[at]
 
-        top_level = [position for position in range(n) if parent[position] == -1]
+        top_level = self._kids(-1)
         if all(position in remaining for position in top_level) and not any(p in unwrapped for p in top_level):
             for position in top_level:
                 reveal(position, REASON_EMPTY_FUNCTION)
@@ -734,7 +868,9 @@ class FunctionContext:
             if processed[position]:
                 return
             processed[position] = 1
-            for member in self.group(position):
+            group = self.group(position)
+            self._charge(len(group))
+            for member in group:
                 reveal(member, REASON_GROUP)
             owner = parent[position]
             if owner >= 0 and owner not in unwrapped:
@@ -760,8 +896,9 @@ class FunctionContext:
                             reveal(member, REASON_DECLARATION)
                     candidates = hidden_defs.get(name)
                     if candidates:
-                        reached = self.reaching(position, name, candidates)
-                        for member in sorted(candidates if reached is None else reached):
+                        reached = self._reaching_sorted(position, name, candidates)
+                        # a copy: revealing a member removes it from candidates
+                        for member in list(candidates) if reached is None else sorted(reached):
                             reveal(member, REASON_VALUE_READ)
             for name in shape.writes:
                 if name not in done_writes:

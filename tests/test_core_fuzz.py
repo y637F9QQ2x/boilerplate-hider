@@ -550,11 +550,38 @@ def _random_value(rng: random.Random, depth: int = 0):
     return {rng.choice(keys): _random_value(rng, depth + 1) for _ in range(rng.randrange(6))}
 
 
+def _valid_documents():
+    """``(parser, document, expected object)`` for known-valid documents of every format."""
+    vector = vectors.GS_BASIC
+    statements = [Statement(i, text, kind, list(refs), depth, 0x1000 + i) for i, (depth, kind, text, refs) in enumerate(vector.rows)]
+    analysis = HiderEngine().analyze_detailed(statements, vector.function_name)
+    report = function_report(vector.name, 0x1000, statements, analysis)
+    scan = ScanReport("bin", HiderEngine().enabled_names(), (report,), False, ("n",), 1)
+    match = MatchResult([1, 2], "MSVC_GS", "cookie check", True)
+    item = report.items[0]
+    return [
+        (Statement.from_dict, statements[0].to_dict(), statements[0]),
+        (MatchResult.from_dict, match.to_dict(), match),
+        (Analysis.from_dict, analysis.to_dict(), analysis),
+        (ReportItem.from_dict, item.to_dict(), item),
+        (FunctionReport.from_dict, report.to_dict(), report),
+        (ScanReport.from_dict, scan.to_dict(), scan),
+    ]
+
+
 def test_fuzz_from_dict_validators():
     rng = random.Random(SEED + 10)
     parsers = (Statement.from_dict, MatchResult.from_dict, Analysis.from_dict, ReportItem.from_dict,
                FunctionReport.from_dict, ScanReport.from_dict)
+    valid_samples = _valid_documents()
     accepted = 0
+    for parser, document, expected in valid_samples:
+        assert parser(json.loads(json.dumps(document))) == expected, parser
+        accepted += 1
+    # reason keys that str.isdigit() accepts but that are no plain statement index
+    for key in ("²", "٣", "３", "", "+1", "9" * 20):
+        with pytest.raises(ParseError):
+            Analysis.from_dict({"statements": 0, "hidden": [], "matches": [], "patterns": [], "reasons": {key: "x"}})
     for _ in range(ITERATIONS):
         value = _random_value(rng)
         for parser in parsers:
@@ -563,7 +590,7 @@ def test_fuzz_from_dict_validators():
                 accepted += 1
             except ParseError:
                 pass
-    assert accepted >= 0
+    assert accepted >= len(valid_samples)
 
 
 def test_fuzz_byte_reader():

@@ -64,10 +64,10 @@ def test_sub_variable_suffixes_belong_to_the_identifier():
 
 
 def test_colon_that_is_not_a_suffix():
-    assert texts("label_140050b44:") == ["label_140050b44", ":"]
+    assert texts("label_140003b44:") == ["label_140003b44", ":"]
     assert texts("modu.dp.d(0:r14_3, r12_1)") == ["modu", ".", "dp", ".", "d", "(", "0", ":", "r14_3", ",", "r12_1", ")"]
     assert texts("rdx:rax") == ["rdx", ":", "rax"]
-    assert texts("NP_CONTEXT::NP_CTX") == ["NP_CONTEXT", "::", "NP_CTX"]
+    assert texts("CTX::ENTRY") == ["CTX", "::", "ENTRY"]
     assert texts("fs:[0x28]") == ["fs", ":", "[", "0x28", "]"]
     assert texts("a ? b : c") == ["a", "?", "b", ":", "c"]
 
@@ -168,7 +168,7 @@ def test_token_base_and_split_suffix():
 
 
 def test_tokenize_is_deterministic_and_lossless_for_non_space_text():
-    text = "rcx_8, zmm0_1 = UdfChangeOrVerifyBitmapRun(arg4, 0, *r8_2, *(&var_48:4 + (rsi_1 << 2)))"
+    text = "rcx_8, zmm0_1 = update_bitmap_run(arg4, 0, *r8_2, *(&var_48:4 + (rsi_1 << 2)))"
     first = tokenize(text)
     assert first == tokenize(text)
     assert "".join(token.text for token in first) == text.replace(" ", "")

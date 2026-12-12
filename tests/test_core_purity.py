@@ -104,8 +104,16 @@ def test_only_adapter_and_plugin_import_binaryninja(path):
         assert relative(path).replace(os.sep, "/") in ("boilerplate_hider/bn_adapter.py", "boilerplate_hider/plugin.py")
 
 
-FORBIDDEN_MODULES = {"tomllib", "subprocess", "socket", "urllib", "http", "requests", "ctypes", "pickle", "marshal", "shelve"}
+FORBIDDEN_MODULES = {
+    "tomllib", "subprocess", "socket", "ssl", "urllib", "http", "ftplib", "smtplib", "requests", "ctypes", "pickle",
+    "marshal", "shelve", "multiprocessing", "webbrowser", "asyncio",
+}
 FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
+FORBIDDEN_OS = ("system", "popen", "startfile", "fork", "forkpty", "remove", "unlink")
+
+
+def forbidden_os_name(name):
+    return name in FORBIDDEN_OS or name.startswith(("spawn", "exec"))
 FORBIDDEN_TYPING = {"Self", "TypeAlias", "override", "TypeVarTuple", "Unpack", "LiteralString", "Never"}
 FORBIDDEN_ATTRIBUTES = {("enum", "StrEnum"), ("itertools", "batched"), ("datetime", "UTC"), ("asyncio", "TaskGroup")}
 
@@ -139,9 +147,17 @@ def test_no_forbidden_constructs(path):
         if isinstance(node, ast.ImportFrom) and node.module:
             for alias in node.names:
                 assert (node.module, alias.name) not in FORBIDDEN_ATTRIBUTES, relative(path)
+                assert not (node.module == "os" and forbidden_os_name(alias.name)), (relative(path), alias.name)
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             assert (node.value.id, node.attr) not in FORBIDDEN_ATTRIBUTES, relative(path)
-            assert not (node.value.id == "os" and node.attr in ("system", "popen", "exec", "spawn")), relative(path)
+            assert not (node.value.id == "os" and forbidden_os_name(node.attr)), (relative(path), node.attr)
+
+
+def test_forbidden_os_names():
+    for name in ("system", "popen", "startfile", "fork", "forkpty", "remove", "unlink", "execv", "execvpe", "spawnv", "spawnlp"):
+        assert forbidden_os_name(name), name
+    for name in ("path", "environ", "sep", "walk", "getcwd"):
+        assert not forbidden_os_name(name), name
 
 
 @pytest.mark.parametrize("path", [p for p in PLUGIN_FILES if os.path.basename(p) != "__init__.py" or "core" in p], ids=relative)
@@ -174,11 +190,63 @@ def test_core_has_no_module_level_mutable_state(path):
 
 
 def test_root_init_has_the_required_guard():
+    """Only a missing ``binaryninja`` is tolerated; any other ImportError is re-raised."""
     source, tree = parse(os.path.join(REPO, "__init__.py"))
     assert len(tree.body) == 1 and isinstance(tree.body[0], ast.Try)
+    assert len(tree.body[0].handlers) == 1
     handler = tree.body[0].handlers[0]
     assert isinstance(handler.type, ast.Name) and handler.type.id == "ImportError"
+    assert handler.name == "_exc"
+    assert len(handler.body) == 1 and isinstance(handler.body[0], ast.If)
+    condition = ast.get_source_segment(source, handler.body[0].test) or ""
+    assert "__package__" in condition and '"binaryninja"' in condition
+    raised = handler.body[0].body
+    assert len(raised) == 1 and isinstance(raised[0], ast.Raise) and raised[0].exc is None, "a bare raise"
+    assert not handler.body[0].orelse
     assert "from .boilerplate_hider.plugin import register as _r" in source
+
+
+def _text(name):
+    with open(os.path.join(REPO, name), encoding="utf-8", newline="") as handle:
+        return handle.read()
+
+
+def test_gitattributes_forces_lf():
+    assert _text(".gitattributes") == "* text=auto eol=lf\n"
+
+
+def test_ci_runs_every_os_and_python_version():
+    ci = _text(os.path.join(".github", "workflows", "ci.yml"))
+    assert "fail-fast: false" in ci
+    assert "os: [ubuntu-latest, windows-latest, macos-latest]" in ci
+    assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
+    assert "python -m coverage run -m pytest tests/ -v" in ci and "python -m coverage report" in ci
+
+
+def test_release_workflow_uses_the_vector35_action():
+    assert "Vector35/plugin_actions@v1" in _text(os.path.join(".github", "workflows", "release.yml"))
+
+
+def test_pyproject_header_and_coverage_gate():
+    """Parsed as text: tomllib needs Python 3.11."""
+    pyproject = _text("pyproject.toml")
+    assert pyproject.splitlines()[0] == "# Boilerplate Hider is a Binary Ninja plugin, not an installable Python distribution."
+    report = pyproject.split("[tool.coverage.report]", 1)[1].split("\n[", 1)[0]
+    assert "fail_under = 90" in report.splitlines()
+    assert 'include = ["boilerplate_hider/core/*"]' in report.splitlines()
+
+
+def test_no_ai_attribution_or_bylines():
+    """Docs and code carry no AI attribution and no author byline (the copyright notice is enough)."""
+    banned = ("co-authored-by", "generated with", "claude", "anthropic", "chatgpt", "openai")
+    for path in [os.path.join(REPO, "README.md"), os.path.join(REPO, "plugin.json")] + PLUGIN_FILES:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read().lower()
+        assert not [phrase for phrase in banned if phrase in text], relative(path)
+    # the copyright holder is named in LICENSE and plugin.json only; the README ends with the license line
+    readme = _text("README.md")
+    assert "Kazuma Matsumoto" not in readme
+    assert readme.endswith("\n\nMIT, see [LICENSE](LICENSE).\n")
 
 
 def test_package_version_matches_manifest():

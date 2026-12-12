@@ -105,7 +105,7 @@ def test_switch_case_default_for_and_ssa_loops():
 
 
 def test_markers_share_the_owner_instruction():
-    hlil = from_rows(vectors.UDF_DETERMINE_MEDIA_TYPE.rows)
+    hlil = from_rows(vectors.GS_LOOPS_AND_LABELS.rows)
     collected = statements_from_hlil(hlil)
     kinds = [s.kind for s in collected.statements]
     else_position = kinds.index("else")
@@ -143,6 +143,73 @@ def test_visit_budget_stops_pathological_trees():
     hlil = builder.finish([blocks])
     collected = statements_from_hlil(hlil, max_statements=2)
     assert collected.truncated
+
+
+def test_header_text_over_the_statement_limit_is_cut_not_fatal():
+    """``if (`` / ``for (`` / ``case`` around expressions of the maximal size must not fail the function."""
+    from boilerplate_hider.core.models import MAX_STATEMENT_TEXT
+
+    builder = Builder()
+    condition = "c" * MAX_STATEMENT_TEXT  # one token of exactly the limit
+    big_if = builder.if_(condition, [builder.stmt(OP.HLIL_CALL, "inside()")])
+    part = "p" * 600_000
+    big_for = builder.for_(part, part, part, [builder.stmt(OP.HLIL_CALL, "body()")])
+    big_case = builder.case(["v" * 400_000] * 3, [builder.stmt(OP.HLIL_BREAK, "break")])
+    switch = builder.switch("x", [big_case])
+    hlil = builder.finish([builder.stmt(OP.HLIL_CALL, "__chkstk()", ["__chkstk"]), big_if, big_for, switch])
+    collected = statements_from_hlil(hlil)
+    assert not collected.truncated
+    texts = [statement.text for statement in collected.statements]
+    assert all(len(text) <= MAX_STATEMENT_TEXT for text in texts)
+    assert texts[1].startswith("if (ccc") and len(texts[1]) == MAX_STATEMENT_TEXT
+    assert texts[3].startswith("for (ppp") and len(texts[3]) == MAX_STATEMENT_TEXT
+    assert texts[6].startswith("case vvv") and len(texts[6]) == MAX_STATEMENT_TEXT
+    result = analyze_hlil(hlil, HiderEngine())
+    assert result.plan.statements == len(texts) and not result.analysis.skipped
+    assert result.analysis.hidden == {0}, "the probe call is still hidden"
+
+
+def test_nesting_deeper_than_the_core_limit_hides_nothing():
+    """Clamping the depth flattened the structure (an if at the limit seemed to have an empty body)."""
+    from boilerplate_hider.core.errors import LimitExceeded
+    from boilerplate_hider.core.models import MAX_DEPTH
+
+    builder = Builder()
+    node = builder.stmt(OP.HLIL_CALL, "__chkstk()", ["__chkstk"])
+    for _ in range(MAX_DEPTH + 2):  # 10002 nested ifs; the walker is iterative
+        node = builder.if_("x", [node])
+    view = bn.BinaryView(b"\x00" * 16, filename="C:/samples/deep.sys")
+    function = bn.Function(view, 0x140001000, "deep")
+    hlil = builder.finish([node], function)
+    view.add_function_object(function)
+    with pytest.raises(LimitExceeded, match="nesting deeper than 10000 levels"):
+        analyze_hlil(hlil, HiderEngine())
+    report = build_function_report(function, HiderEngine())
+    assert report.error == "LimitExceeded: HLIL nesting deeper than 10000 levels" and not report.items
+    line = bn.LinearDisassemblyLine(
+        bn.LinearDisassemblyLineType.CodeDisassemblyLineType, function, None,
+        bn.DisassemblyTextLine(tokens_for("if (x)"), node.address, hlil[node.instr_index]),
+    )
+    lines = [line]
+    quiet = lambda view: (HiderEngine(), 20000, bn_adapter.RenderOptions(markers="off"))  # noqa: E731
+    cache = AnalysisCache()
+    assert filter_body_lines(function, lines, quiet, cache) is lines
+    assert len(cache) == 1, "the skip is cached: the next repaint does not walk the HLIL again"
+    assert any("nesting deeper than 10000 levels" in text for level, text in bn.LOG if level == "error")
+
+
+def test_functions_over_the_work_budget_are_skipped_not_failed():
+    from boilerplate_hider.core.engine import SKIP_TOO_COMPLEX
+
+    hlil = from_rows([(0, "HLIL_CALL", "__chkstk()", ("__chkstk",))] + [(0, "HLIL_LABEL", "label_%d:" % i, ()) for i in range(30)])
+    prepared = bn_adapter.prepare_hlil(hlil, HiderEngine())
+    prepared.context.max_work = 100  # a tiny budget instead of a huge function
+    result = bn_adapter.analyze_prepared(prepared, HiderEngine(), "f")
+    assert result.analysis.skipped == SKIP_TOO_COMPLEX and result.analysis.hidden == frozenset()
+    assert result.hidden_instructions == frozenset() and not result.truncated
+    assert result.plan.skipped == SKIP_TOO_COMPLEX and result.plan.hidden == frozenset() and result.plan.weight() == 1
+    prepared.context.max_work = 10**9
+    assert bn_adapter.analyze_prepared(prepared, HiderEngine(), "f").analysis.hidden == {0}, "a fresh budget per analysis"
 
 
 def test_empty_else_and_default_blocks_are_not_branches():
@@ -192,8 +259,8 @@ def test_statement_metadata():
 # analysis and instruction mapping
 # --------------------------------------------------------------------------
 def test_analyze_hlil_maps_statements_to_instructions():
-    hlil = from_rows(vectors.UDF_QUICK_GROW_SESSION.rows)
-    result = analyze_hlil(hlil, HiderEngine(), "UdfQuickGrowSession")
+    hlil = from_rows(vectors.GS_BASIC.rows)
+    result = analyze_hlil(hlil, HiderEngine(), "send_packet")
     assert result.analysis.hidden == {0, 1, 18}
     assert result.hidden_instructions == {result.instructions[0], result.instructions[1], result.instructions[18]}
     assert not result.truncated
@@ -210,12 +277,12 @@ def test_instruction_hidden_only_when_every_statement_is():
 
 
 def test_analyze_function_requires_hlil():
-    view, function = make_function(vectors.UDF_QUICK_GROW_SESSION.rows)
+    view, function = make_function(vectors.GS_BASIC.rows)
     assert analyze_function(function, HiderEngine()).analysis.hidden == {0, 1, 18}
     function.set_hlil(None)
     with pytest.raises(HiderError):
         analyze_function(function, HiderEngine())
-    hlil = from_rows(vectors.UDF_QUICK_GROW_SESSION.rows)
+    hlil = from_rows(vectors.GS_BASIC.rows)
     function.set_hlil(hlil, available=False)
     with pytest.raises(HiderError):
         analyze_function(function, HiderEngine(), generate=False)
@@ -277,7 +344,7 @@ def test_cache_is_thread_safe():
 
 
 def test_hidden_instructions_uses_existing_hlil_and_caches():
-    view, function = make_function(vectors.UDF_QUICK_GROW_SESSION.rows)
+    view, function = make_function(vectors.GS_BASIC.rows)
     get = provider()
     cache = AnalysisCache()
     hlil, hidden = hidden_instructions(function, get, cache)
@@ -286,14 +353,14 @@ def test_hidden_instructions_uses_existing_hlil_and_caches():
     assert hidden_instructions(function, get, cache)[1] is hidden, "second call is served from the cache"
     assert len(cache) == 1
     # new HLIL (re-analysis) invalidates the entry
-    function.set_hlil(from_rows(vectors.UDF_QUICK_GROW_SESSION.rows))
+    function.set_hlil(from_rows(vectors.GS_BASIC.rows))
     hlil_two, hidden_two = hidden_instructions(function, get, cache)
     assert hlil_two is not hlil and hidden_two == hidden
     # different settings use a different entry
     _hlil, nothing = hidden_instructions(function, provider(enabled=[]), cache)
     assert nothing == frozenset() and len(cache) == 2
     # no HLIL yet: nothing hidden and no generation is triggered
-    function.set_hlil(from_rows(vectors.UDF_QUICK_GROW_SESSION.rows), available=False)
+    function.set_hlil(from_rows(vectors.GS_BASIC.rows), available=False)
     requests = function.hlil_requests
     assert hidden_instructions(function, get, cache) == (None, frozenset())
     assert function.hlil_requests == requests
@@ -303,7 +370,7 @@ def test_hidden_instructions_uses_existing_hlil_and_caches():
 # linear view
 # --------------------------------------------------------------------------
 def test_body_lines_drop_hidden_instructions():
-    view, function = make_function(vectors.UDF_QUICK_GROW_SESSION.rows)
+    view, function = make_function(vectors.GS_BASIC.rows)
     lines = linear_lines(function.hlil_if_available, function)
     result = filter_body_lines(function, lines, provider(), AnalysisCache())
     shown = text_of(result)
@@ -320,7 +387,7 @@ def test_body_lines_with_braces_and_else_lines():
     lines = linear_lines(function.hlil_if_available, function, pseudo_c=True)
     shown = text_of(filter_body_lines(function, lines, provider(), AnalysisCache()))
     assert shown == ["fgets(&buf, 0x40, stdin);", "puts(&buf);", ""], "braces and noreturn go with the if; the blank line has no instruction"
-    kept_rows = vectors.UDF_QUERY_FREE_BLOCKS.rows
+    kept_rows = vectors.GS_IF_ELSE.rows
     view, function = make_function(kept_rows)
     lines = linear_lines(function.hlil_if_available, function, pseudo_c=True)
     shown = text_of(filter_body_lines(function, lines, provider(), AnalysisCache()))
@@ -328,7 +395,7 @@ def test_body_lines_with_braces_and_else_lines():
 
 
 def test_body_lines_untouched_when_nothing_is_hidden():
-    view, function = make_function(vectors.WPP_SF_D.rows)
+    view, function = make_function(vectors.PLAIN_FORWARDER.rows)
     lines = linear_lines(function.hlil_if_available, function)
     assert filter_body_lines(function, lines, provider(), AnalysisCache()) is lines
     assert filter_body_lines(None, lines, provider()) is lines
@@ -338,8 +405,8 @@ def test_body_lines_untouched_when_nothing_is_hidden():
 
 
 def test_ssa_body_lines_are_left_alone():
-    view, function = make_function(vectors.UDF_QUICK_GROW_SESSION.rows)
-    ssa = from_rows(vectors.UDF_QUICK_GROW_SESSION.rows)  # stands in for hlil.ssa_form: a different IL function
+    view, function = make_function(vectors.GS_BASIC.rows)
+    ssa = from_rows(vectors.GS_BASIC.rows)  # stands in for hlil.ssa_form: a different IL function
     lines = linear_lines(ssa, function)
     assert filter_body_lines(function, lines, provider(), AnalysisCache()) is lines
 
@@ -369,7 +436,7 @@ def test_block_lines_drop_hidden_instructions_and_keep_a_placeholder():
 
 
 def test_block_lines_for_other_graph_types_are_untouched():
-    view, function = make_function(vectors.UDF_QUICK_GROW_SESSION.rows)
+    view, function = make_function(vectors.GS_BASIC.rows)
     hlil = function.hlil_if_available
     collected = statements_from_hlil(hlil)
     check = collected.instructions[18]
@@ -394,7 +461,7 @@ def test_render_layer_class():
     assert layer_class.default_enable_state == bn.RenderLayerDefaultEnableState.EnabledByDefaultRenderLayerDefaultEnableState
     layer_class.register()
     layer = bn.RenderLayer.registered[-1]
-    view, function = make_function(vectors.UDF_QUICK_GROW_SESSION.rows)
+    view, function = make_function(vectors.GS_BASIC.rows)
     hlil = function.hlil_if_available
     lines = linear_lines(hlil, function)
     for body in ("HLIL Function Body", "Language Representation Function Body"):
@@ -406,7 +473,7 @@ def test_render_layer_class():
     block, block_lines = graph_block(hlil, function, [collected.instructions[17], collected.instructions[18], collected.instructions[19]])
     graph = flow_graph([(block_lines, block)])
     layer.apply_to_flow_graph(graph)
-    assert text_of(graph.nodes[0].lines) == ["result = UdfSendSptCdb(arg1, &var_30, nullptr, 0, var_68_1, var_60_1)", "return result"]
+    assert text_of(graph.nodes[0].lines) == ["result = queue_packet(arg1, &buffer, retries, flags)", "return result"]
 
 
 def test_render_layer_errors_leave_lines_untouched_and_log_once():
@@ -415,7 +482,7 @@ def test_render_layer_errors_leave_lines_untouched_and_log_once():
 
     layer_class = make_render_layer_class(broken, AnalysisCache())
     layer = layer_class()
-    view, function = make_function(vectors.UDF_QUICK_GROW_SESSION.rows)
+    view, function = make_function(vectors.GS_BASIC.rows)
     hlil = function.hlil_if_available
     lines = linear_lines(hlil, function)
     for _ in range(3):
@@ -458,14 +525,14 @@ def test_log_falls_back_without_logger_argument(monkeypatch):
 # reports
 # --------------------------------------------------------------------------
 def test_build_function_report_and_listing():
-    view, function = make_function(vectors.UDF_QUICK_GROW_SESSION.rows, "UdfQuickGrowSession", 0x14003E568)
+    view, function = make_function(vectors.GS_BASIC.rows, "send_packet", 0x140002400)
     report = build_function_report(function, HiderEngine())
-    assert report.name == "UdfQuickGrowSession" and report.address == 0x14003E568
+    assert report.name == "send_packet" and report.address == 0x140002400
     assert report.hidden_count == 3 and not report.error
     listing = build_listing(function, HiderEngine())
     assert listing.startswith("// Boilerplate Hider: 3 of 20 statements hidden (MSVC_GS: 3)\n")
     assert "__security" not in listing
-    view, runtime = make_function(vectors.GS_HANDLER_CHECK_COMMON.rows, "__GSHandlerCheckCommon")
+    view, runtime = make_function(vectors.GS_RUNTIME_ROUTINE.rows, "__GSHandlerCheckCommon")
     assert build_listing(runtime, HiderEngine()).startswith(
         "// Boilerplate Hider: nothing hidden: this function is itself a compiler runtime routine (such as "
         "__security_check_cookie or __chkstk), so its body is never filtered.\n"
@@ -473,15 +540,15 @@ def test_build_function_report_and_listing():
     big = make_function([(0, "HLIL_CALL", "f%d()" % number, ()) for number in range(12)], "big")[1]
     assert build_listing(big, HiderEngine(), max_statements=10).startswith(
         "// Boilerplate Hider: nothing hidden: it has more than 10 HLIL statements; raise the limit with the "
-        "setting boilerplateHider.maxStatements (Settings > Boilerplate Hider).\n"
+        "setting boilerplate_hider.maxStatements (Settings > Boilerplate Hider).\n"
     ),"the listing says how to analyse a large function"
     assert "f11()" in build_listing(big, HiderEngine(), max_statements=10), "the statements are still listed"
-    view, plain = make_function(vectors.WPP_SF_D.rows, "WPP_SF_D")
+    view, plain = make_function(vectors.PLAIN_FORWARDER.rows, "forward_message")
     assert build_listing(plain, HiderEngine()).startswith("// Boilerplate Hider: 0 of 2 statements hidden\n")
 
 
 def test_build_function_report_captures_failures():
-    view, function = make_function(vectors.UDF_QUICK_GROW_SESSION.rows)
+    view, function = make_function(vectors.GS_BASIC.rows)
     function.raise_on_hlil = RuntimeError("core failure")
     report = build_function_report(function, HiderEngine())
     assert report.error == "RuntimeError: core failure" and report.items == ()
@@ -492,7 +559,7 @@ def test_build_function_report_captures_failures():
         "see the function's analysis warnings)"
     )
     odd = bn.Function(view, -1, 1234)  # type: ignore[arg-type]
-    odd.set_hlil(from_rows(vectors.WPP_SF_D.rows))
+    odd.set_hlil(from_rows(vectors.PLAIN_FORWARDER.rows))
     report = build_function_report(odd, HiderEngine())
     assert report.name == "1234" and report.address is None
 
@@ -527,5 +594,5 @@ def test_view_name():
 def test_tokens_for_helper_matches_text():
     text = 'int64_t rax_1 = __security_cookie ^ &var_88 /* x */ "s\\"q"'
     assert "".join(token.text for token in tokens_for(text)) == text
-    lines = body_lines(from_rows(vectors.WPP_SF_D.rows))
+    lines = body_lines(from_rows(vectors.PLAIN_FORWARDER.rows))
     assert len(lines) == 2

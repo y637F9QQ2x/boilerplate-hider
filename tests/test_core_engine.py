@@ -9,7 +9,7 @@ from boilerplate_hider.core.errors import ParseError
 from boilerplate_hider.core.models import MatchResult, Statement
 from boilerplate_hider.core.recognizers import BUILTIN_PATTERNS, ChkstkRecognizer, MsvcGsRecognizer, Recognizer
 
-MIXED = vectors.RTL_RAISE_STATUS  # MSVC_GS hides 3, CHKSTK hides 23
+MIXED = vectors.GS_NORETURN_WITH_PROBE  # MSVC_GS hides 2, CHKSTK hides 7
 
 
 @pytest.mark.parametrize("vector", vectors.ALL_VECTORS, ids=lambda v: v.name)
@@ -32,20 +32,20 @@ def test_default_engine_enables_every_builtin():
 def test_union_of_enabled_recognizers():
     stmts = statements(MIXED.rows)
     engine = HiderEngine()
-    assert engine.analyze(stmts) == {3, 23}
+    assert engine.analyze(stmts) == {2, 7}
     engine.disable("CHKSTK")
-    assert engine.analyze(stmts) == {3}
+    assert engine.analyze(stmts) == {2}
     engine.disable("MSVC_GS")
     assert engine.analyze(stmts) == set()
     engine.enable("CHKSTK")
-    assert engine.analyze(stmts) == {23}
+    assert engine.analyze(stmts) == {7}
     engine.set_enabled("MSVC_GS", True)
-    assert engine.analyze(stmts) == {3, 23}
+    assert engine.analyze(stmts) == {2, 7}
 
 
 def test_enabled_argument():
     stmts = statements(MIXED.rows)
-    assert HiderEngine(enabled=["CHKSTK"]).analyze(stmts) == {23}
+    assert HiderEngine(enabled=["CHKSTK"]).analyze(stmts) == {7}
     assert HiderEngine(enabled=[]).analyze(stmts) == set()
     assert HiderEngine(enabled=("MSVC_GS", "CHKSTK")).enabled_names() == ("MSVC_GS", "CHKSTK")
     with pytest.raises(KeyError):
@@ -65,7 +65,7 @@ def test_enable_disable_validation():
 
 def test_custom_recognizer_lists():
     stmts = statements(MIXED.rows)
-    assert HiderEngine([ChkstkRecognizer()]).analyze(stmts) == {23}
+    assert HiderEngine([ChkstkRecognizer()]).analyze(stmts) == {7}
     assert HiderEngine([]).analyze(stmts) == set()
     with pytest.raises(ParseError):
         HiderEngine([ChkstkRecognizer(), ChkstkRecognizer()])
@@ -107,23 +107,23 @@ def test_cross_recognizer_consistency():
 
 def test_detailed_analysis():
     stmts = statements(MIXED.rows)
-    analysis = HiderEngine().analyze_detailed(stmts, "RtlRaiseStatus")
+    analysis = HiderEngine().analyze_detailed(stmts, "raise_fatal")
     assert analysis.statement_count == len(stmts)
-    assert analysis.hidden == {3, 23}
+    assert analysis.hidden == {2, 7}
     assert analysis.patterns == BUILTIN_PATTERNS
     assert analysis.skipped == ""
     assert analysis.counts() == {"CHKSTK": 1, "MSVC_GS": 1}
-    assert analysis.roles() == {3: ("MSVC_GS", "cookie setup"), 23: ("CHKSTK", "probe call")}
-    assert MatchResult([2], "MSVC_GS", "declaration", False) in analysis.matches
+    assert analysis.roles() == {2: ("MSVC_GS", "cookie setup"), 7: ("CHKSTK", "probe call")}
+    assert MatchResult([1], "MSVC_GS", "declaration", False) in analysis.matches
 
 
 def test_runtime_routines_are_skipped():
-    vector = vectors.GS_HANDLER_CHECK_COMMON
+    vector = vectors.GS_RUNTIME_ROUTINE
     stmts = statements(vector.rows)
     analysis = HiderEngine().analyze_detailed(stmts, "__GSHandlerCheckCommon")
     assert analysis.skipped == SKIP_RUNTIME and analysis.hidden == frozenset() and analysis.matches == ()
-    assert HiderEngine().analyze(stmts, "") == {14}
-    assert HiderEngine().analyze(stmts, "GSHandlerCheckCommon") == {14}
+    assert HiderEngine().analyze(stmts, "") == {6}
+    assert HiderEngine().analyze(stmts, "GSHandlerCheckCommon") == {6}
 
 
 def test_function_name_validation():
@@ -160,7 +160,7 @@ def test_indices_are_reported_not_positions():
 
 
 def test_results_are_deterministic():
-    stmts = statements(vectors.UDF_IS_8DOT3_NAME.rows)
+    stmts = statements(vectors.GS_COOKIE_REUSED.rows)
     first = HiderEngine().analyze_detailed(stmts)
     for _ in range(5):
         assert HiderEngine().analyze_detailed(stmts) == first
@@ -211,7 +211,7 @@ def test_config_rejects(config):
 def test_analysis_round_trip():
     analysis = HiderEngine().analyze_detailed(statements(MIXED.rows))
     data = analysis.to_dict()
-    assert data["hidden"] == [3, 23] and data["statements"] == len(MIXED.rows)
+    assert data["hidden"] == [2, 7] and data["statements"] == len(MIXED.rows)
     assert Analysis.from_dict(data) == analysis
 
 
@@ -232,6 +232,20 @@ def test_analysis_round_trip():
 def test_analysis_from_dict_rejects(data):
     with pytest.raises(ParseError):
         Analysis.from_dict(data)
+
+
+@pytest.mark.parametrize("key", ["²", "٣", "３", "", "1 ", " 1", "+1", "-1", "1.0", "9" * 20])
+def test_analysis_reason_keys_must_be_ascii_digits(key):
+    """``str.isdigit`` accepts a superscript two (``int`` then fails with a plain ValueError) and other
+    scripts' digits; only 1-19 ASCII digits are statement indices."""
+    data = {"statements": 0, "hidden": [], "matches": [], "patterns": [], "reasons": {key: "x"}}
+    with pytest.raises(ParseError):
+        Analysis.from_dict(data)
+
+
+def test_analysis_reason_keys_accept_ascii_digits():
+    data = {"statements": 0, "hidden": [], "matches": [], "patterns": [], "reasons": {"3": "x", "9" * 18: "y"}}
+    assert dict(Analysis.from_dict(data).reasons) == {3: "x", int("9" * 18): "y"}
 
 
 def test_spec_example_statement_lists():

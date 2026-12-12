@@ -1,99 +1,67 @@
 """Known-answer vectors.
 
-``REAL_VECTORS`` are verbatim HLIL statements produced by Binary Ninja
-(build with API revision 775c3b5e) for functions of Windows 11 kernel
-binaries (``udfs.sys``, ``ntoskrnl.exe``, MSVC-compiled with /GS and /guard:cf)
-and the macOS/AArch64 example in Binary Ninja's own documentation
-(docs/dev/bnil-hlil.html, "AST and Non-AST Forms").  Rows are
+Every vector was written for this repository or captured from its own test
+sources; none is taken from a third-party binary or from third-party
+documentation (``tests/PROVENANCE.md``).
+
+``FUNCTION_VECTORS`` are whole functions constructed in Binary Ninja's HLIL
+notation around the publicly documented code shapes of MSVC ``/GS`` (cookie
+XOR frame address, ``__security_check_cookie``), ``/guard:cf`` (a check call
+before an indirect call), stack probes (``__chkstk``, ``__alloca_probe``) and
+the Clang stack protector on macOS.  Their other code is invented.  Rows are
 ``(depth, kind, text, refs)`` in AST order: ``depth`` is the nesting level
-the adapter assigns, ``kind`` the HLIL operation, ``refs`` the symbol
-tokens of the statement.  Wrapped lines are joined the way the statement's
-tokens are.  The two ``printmessage`` vectors come from Binary Ninja 6.0
-(build 10905, Microsoft PDB names) for the Windows 11 ``findstr.exe`` of
-``SysWOW64`` (MSVC x86: ``__alloca_probe``, ``@__security_check_cookie@4``)
-and ``System32`` (MSVC x64: ``__chkstk``); a line Binary Ninja wraps is joined
-with one space.
+the adapter assigns, ``kind`` the HLIL operation, ``refs`` the symbol tokens
+of the statement.
 
 ``SYNTHETIC_VECTORS`` are constructed in the same notation to cover
-compilers and corner cases for which no binary was at hand (GCC/Linux x86
-and x86-64, MinGW, OpenBSD, 32-bit MSVC, the consistency rules).  They use
-the spellings Binary Ninja uses in the real vectors (``*(gsbase + 0x188)``,
-``noreturn``, ``&var_88``).
+compilers and corner cases (GCC/Linux x86 and x86-64, MinGW, OpenBSD, 32-bit
+MSVC, the consistency rules), and ``FEATURE_VECTORS`` the guard folds,
+labels, inference and the newer names.  They use the spellings Binary Ninja
+uses (``*(gsbase + 0x188)``, ``noreturn``, ``&var_88``).
 
 ``hidden`` is the expected result of the engine with every pattern enabled;
 ``by_pattern`` the expected ``recognize()`` result of each recognizer alone
 (patterns not listed must recognize nothing); ``unwrapped`` the hidden guard
 statements whose branch stays visible one level up.
 
-``CAPTURED_VECTORS`` were captured from Binary Ninja 6.0 (build 10905) for
-binaries compiled for this purpose (``tests/fixtures/README.md`` lists the
-source and the compiler commands): GCC 15 for Linux x86-64 (-O2, -O0, static
-and stripped), i386, AArch64 and PPC64, MinGW-w64, and Clang 21 for Android
-AArch64 and the x86/x64 MSVC targets.  Blank separator lines of the listing
-are left out; everything else is verbatim.
+``CAPTURED_VECTORS`` (``captured_vectors.py``) were captured from Binary
+Ninja for binaries compiled from this repository's own sources in
+``tests/fixtures/src``.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Dict, FrozenSet, Sequence, Tuple
-
-Row = Tuple[int, str, str, Tuple[str, ...]]
-
-VD, VI, AS, CALL, IF, ELSE, RET = "HLIL_VAR_DECLARE", "HLIL_VAR_INIT", "HLIL_ASSIGN", "HLIL_CALL", "HLIL_IF", "else", "HLIL_RET"
-WHILE, DO, DO_END, GOTO, LABEL, BREAK, NORET, TAIL = (
-    "HLIL_WHILE", "HLIL_DO_WHILE", "do_while_end", "HLIL_GOTO", "HLIL_LABEL", "HLIL_BREAK", "HLIL_NORET", "HLIL_TAILCALL"
+from captured_vectors import CAPTURED_VECTORS
+from vectors_base import (  # noqa: F401 - re-exported for the tests
+    AS, BREAK, CALL, CHECK, COOKIE, DO, DO_END, ELSE, FAIL, GOTO, IF, LABEL, NORET, RET, TAIL, VD, VI, WHILE,
+    Vector, _rows,
 )
 
-
-@dataclass(frozen=True)
-class Vector:
-    name: str
-    source: str
-    rows: Tuple[Row, ...]
-    hidden: FrozenSet[int]
-    by_pattern: Dict[str, FrozenSet[int]] = field(default_factory=dict)
-    function_name: str = ""
-    unwrapped: FrozenSet[int] = frozenset()
-
-
-def _rows(*rows: Sequence[object]) -> Tuple[Row, ...]:
-    out = []
-    for row in rows:
-        depth, kind, text = row[0], row[1], row[2]
-        refs = tuple(row[3]) if len(row) > 3 else ()
-        out.append((int(depth), str(kind), str(text), refs))  # type: ignore[arg-type]
-    return tuple(out)
-
-
-COOKIE = ("__security_cookie",)
-CHECK = ("__security_check_cookie",)
-
 # --------------------------------------------------------------------------
-# real Binary Ninja output
+# constructed whole functions
 # --------------------------------------------------------------------------
-UDF_QUICK_GROW_SESSION = Vector(
-    "UdfQuickGrowSession",
-    "udfs.sys 0x14003e568 (MSVC x64, /GS)",
+GS_BASIC = Vector(
+    "msvc x64 /GS, check before the return",
+    "constructed: frame declaration and cookie setup, an if without else, the check and the return",
     _rows(
         (0, VD, "void var_88"),
         (0, VI, "int64_t rax_1 = __security_cookie ^ &var_88", COOKIE),
-        (0, VD, "char rdx"),
-        (0, VI, "char var_15 = rdx"),
-        (0, VI, "int128_t var_30 = zx.o(0)"),
-        (0, VI, "int32_t var_60 = 0xf0"),
-        (0, AS, "var_30.w = 0x1104"),
-        (0, VI, "int64_t Interval = -0x989680"),
-        (0, VI, "int64_t var_20 = 0x8000200"),
-        (0, VI, "int16_t var_18 = 0x4c"),
-        (0, VI, "char var_16 = 0"),
-        (0, VI, "int32_t result = UdfSendSptCdb(arg1, &var_30, &var_20, 0xc, 0, var_60)", ("UdfSendSptCdb",)),
+        (0, VI, "int32_t count = arg2"),
+        (0, VD, "char buffer[0x40]"),
+        (0, CALL, "memset(&buffer, 0, 0x40)", ("memset",)),
+        (0, VI, "int64_t header = 0x5250"),
+        (0, AS, "buffer[0] = header.b"),
+        (0, VI, "int32_t flags = arg3 | 1"),
+        (0, VI, "int16_t length = 0x40"),
+        (0, VI, "char done = 0"),
+        (0, VI, "int32_t result = queue_packet(arg1, &buffer, zx.d(length), flags)", ("queue_packet",)),
         (0, IF, "if (result s>= 0)"),
-        (1, CALL, "KeDelayExecutionThread(0, 0, &Interval)", ("KeDelayExecutionThread",)),
-        (1, VI, "int32_t var_60_1 = 0xa"),
-        (1, VI, "char var_68_1 = 0"),
-        (1, AS, "var_30 = zx.o(0)"),
-        (1, AS, "result = UdfSendSptCdb(arg1, &var_30, nullptr, 0, var_68_1, var_60_1)", ("UdfSendSptCdb",)),
+        (1, CALL, "wait_for_reply(arg1, 0x3e8, &header)", ("wait_for_reply",)),
+        (1, VI, "int32_t retries = count - 1"),
+        (1, VI, "char ack = 1"),
+        (1, AS, "done = ack"),
+        (1, AS, "buffer[1] = done"),
+        (1, AS, "result = queue_packet(arg1, &buffer, retries, flags)", ("queue_packet",)),
         (0, CALL, "__security_check_cookie(rax_1 ^ &var_88)", CHECK),
         (0, RET, "return result"),
     ),
@@ -101,555 +69,356 @@ UDF_QUICK_GROW_SESSION = Vector(
     {"MSVC_GS": frozenset({0, 1, 18})},
 )
 
-UDF_IS_8DOT3_NAME = Vector(
-    "UdfIs8dot3Name",
-    "udfs.sys 0x140050a60 (cookie register merged with the return value)",
+GS_COOKIE_REUSED = Vector(
+    "msvc x64 /GS, cookie register reused by real code",
+    "constructed: the cookie lands in 'result', which one path returns; the copy and the check go",
     _rows(
         (0, VD, "void var_68"),
         (0, VI, "uint64_t result = __security_cookie ^ &var_68", COOKIE),
         (0, VI, "uint64_t result_1 = result"),
-        (0, VI, "uint32_t r9 = zx.d(*arg2)"),
-        (0, VI, "int128_t zmm0 = zx.o(0)"),
-        (0, VI, "STRING DestinationString = struct STRING {\n    .Length = 0\n    .MaximumLength = 0\n    .Buffer = 0\n}"),
-        (0, IF, "if (r9 u<= 0x18)"),
-        (1, VI, "int16_t* rdx = *(arg2 + 8)"),
-        (1, VI, "int32_t r10_1 = 0"),
-        (1, VI, "int32_t rcx = 0"),
+        (0, VI, "int32_t length = zx.d(*arg2)"),
+        (0, IF, "if (length u<= 0x20)"),
+        (1, VI, "char* cursor = *(arg2 + 8)"),
+        (1, VI, "int32_t index = 0"),
         (1, WHILE, "while (true)"),
-        (2, AS, "result = zx.q(*rdx)"),
-        (2, IF, "if (result.w == 0x20)"),
-        (3, GOTO, "goto label_140050b44"),
-        (2, VD, "char r8_1"),
-        (2, IF, "if (result.w == 0x2e)"),
-        (3, IF, "if (r10_1 != 0)"),
-        (4, GOTO, "goto label_140050b44"),
-        (3, IF, "if (rcx u> 0x10)"),
-        (4, GOTO, "goto label_140050b44"),
-        (3, AS, "r10_1 += 1"),
-        (3, AS, "r8_1 = 1"),
-        (2, ELSE, "else"),
-        (3, AS, "r8_1 = 0"),
-        (2, AS, "rcx += 2"),
-        (2, IF, "if (rcx u>= r9)"),
-        (3, IF, "if (r8_1 != 0)"),
-        (4, BREAK, "break"),
-        (3, AS, "DestinationString.MaximumLength = 0x18"),
-        (3, VD, "void var_28"),
-        (3, AS, "DestinationString.Buffer = &var_28"),
-        (3, AS, "result = RtlUnicodeStringToCountedOemString(&DestinationString, arg2, 0)", ("RtlUnicodeStringToCountedOemString",)),
-        (3, IF, "if (result.d s< 0)"),
-        (4, BREAK, "break"),
-        (3, AS, "zmm0.w = DestinationString.Length"),
-        (3, AS, "zmm0:2.w = DestinationString.MaximumLength"),
-        (3, AS, "zmm0:8.q = DestinationString.Buffer"),
-        (3, VI, "STRING DbcsName = struct STRING {\n    .Length = zmm0.w\n    .MaximumLength = zmm0:2.w\n    .Buffer = zmm0:8.q\n}"),
-        (3, AS, "result = FsRtlIsFatDbcsLegal(ref DbcsName, 0, 0, 0)", ("FsRtlIsFatDbcsLegal",)),
-        (3, GOTO, "goto label_140050b24"),
-        (2, AS, "rdx = &rdx[1]"),
-        (0, LABEL, "label_140050b44:"),
+        (2, AS, "result = zx.q(*cursor)"),
+        (2, IF, "if (result.b == 0x2f)"),
+        (3, GOTO, "goto label_reject"),
+        (2, AS, "index += 1"),
+        (2, IF, "if (index u>= length)"),
+        (3, BREAK, "break"),
+        (2, AS, "cursor = &cursor[1]"),
+        (1, AS, "result = check_name(arg2, index)", ("check_name",)),
+        (1, GOTO, "goto label_done"),
+        (0, LABEL, "label_reject:"),
         (0, AS, "result.b = 0"),
-        (0, LABEL, "label_140050b24:"),
+        (0, LABEL, "label_done:"),
         (0, CALL, "__security_check_cookie(result_1 ^ &var_68)", CHECK),
         (0, RET, "return result"),
     ),
-    # 'result' (the cookie register) is reused by real code, so its setup and
-    # the frame declaration stay; the copy into result_1 and the check go.
-    frozenset({2, 44}),
-    {"MSVC_GS": frozenset({2, 44})},
+    # the path that skips the if returns the cookie register, so its setup
+    # and the frame declaration stay; the copy into result_1 and the check go.
+    frozenset({2, 20}),
+    {"MSVC_GS": frozenset({2, 20})},
 )
 
-UDF_QUERY_FREE_BLOCKS = Vector(
-    "UdfQueryFreeBlocksAndNWA",
-    "udfs.sys 0x14000c314 (if/else with WPP tracing)",
+GS_IF_ELSE = Vector(
+    "msvc x64 /GS, if/else with logging in both branches",
+    "constructed: nested ifs in both branches of an if/else before the check",
     _rows(
         (0, VD, "void var_78"),
         (0, VI, "int64_t rax_1 = __security_cookie ^ &var_78", COOKIE),
-        (0, VI, "int32_t var_28 = 0"),
-        (0, VI, "char rdx = (*(arg1 + 0x1e0)).b"),
-        (0, VI, "DEVICE_OBJECT* rcx = *(arg1 + 0x18)"),
-        (0, VI, "uint128_t var_48 = zx.o(0)"),
-        (0, VI, "int32_t var_38 = (zx.o(0)).d"),
-        (0, VI, "int32_t result_1 = UdfReadTrackInfo(rcx, rdx, &var_48, 0x24)", ("UdfReadTrackInfo",)),
+        (0, VD, "uint128_t var_48"),
+        (0, VI, "int32_t status = read_block(arg1, &var_48, 0x24)", ("read_block",)),
         (0, VD, "uint64_t result"),
-        (0, IF, "if (result_1 s>= 0)"),
-        (1, AS, "*arg2 = var_38:3.b"),
-        (1, AS, "arg2[1] = var_38:2.b"),
-        (1, AS, "arg2[2] = var_38:1.b"),
-        (1, AS, "arg2[3] = var_38.b"),
-        (1, AS, "*arg3 = var_48:0xf.b"),
-        (1, AS, "arg3[1] = var_48:0xe.b"),
-        (1, AS, "arg3[2] = var_48:0xd.b"),
-        (1, AS, "arg3[3] = var_48:0xc.b"),
-        (1, VI, "void* WPP_GLOBAL_Control_2 = WPP_GLOBAL_Control", ("WPP_GLOBAL_Control",)),
-        (1, IF, "if (WPP_GLOBAL_Control_2 != &WPP_GLOBAL_Control && ((*(WPP_GLOBAL_Control_2 + 0x2c)).b & 0x40) != 0)", ("WPP_GLOBAL_Control",)),
-        (2, VI, "int32_t var_58_1 = *arg3"),
-        (2, CALL, "WPP_SF_DD(*(WPP_GLOBAL_Control_2 + 0x18), 0x23, &WPP_e52acd07aff13d78c7da3c82728a15dd_Traceguids, *arg2)", ("WPP_SF_DD", "WPP_e52acd07aff13d78c7da3c82728a15dd_Traceguids")),
+        (0, IF, "if (status s>= 0)"),
+        (1, AS, "*arg3 = var_48.b"),
+        (1, AS, "arg3[1] = var_48:1.b"),
+        (1, VI, "void* logger = g_logger", ("g_logger",)),
+        (1, IF, "if (logger != 0 && (*(logger + 0x10) & 1) != 0)"),
+        (2, CALL, "log_line(logger, 0x23, *arg3)", ("log_line",)),
         (1, AS, "result = 0"),
         (0, ELSE, "else"),
-        (1, VI, "void* WPP_GLOBAL_Control_1 = WPP_GLOBAL_Control", ("WPP_GLOBAL_Control",)),
-        (1, IF, "if (WPP_GLOBAL_Control_1 != &WPP_GLOBAL_Control && ((*(WPP_GLOBAL_Control_1 + 0x2c)).b & 0x40) != 0)", ("WPP_GLOBAL_Control",)),
-        (2, CALL, "WPP_SF_D(*(WPP_GLOBAL_Control_1 + 0x18), 0x22, &WPP_e52acd07aff13d78c7da3c82728a15dd_Traceguids, result_1)", ("WPP_SF_D", "WPP_e52acd07aff13d78c7da3c82728a15dd_Traceguids")),
-        (1, AS, "result = zx.q(result_1)"),
+        (1, VI, "void* logger_1 = g_logger", ("g_logger",)),
+        (1, IF, "if (logger_1 != 0)"),
+        (2, CALL, "log_line(logger_1, 0x22, status)", ("log_line",)),
+        (1, AS, "result = zx.q(status)"),
         (0, CALL, "__security_check_cookie(rax_1 ^ &var_78)", CHECK),
         (0, RET, "return result"),
     ),
-    frozenset({0, 1, 28}),
-    {"MSVC_GS": frozenset({0, 1, 28})},
+    frozenset({0, 1, 17}),
+    {"MSVC_GS": frozenset({0, 1, 17})},
 )
 
-UDF_CONVERT_UDF_TIME = Vector(
-    "UdfConvertUdfTimeToNtTime",
-    "udfs.sys 0x1400011c0 (nested else chains, compound shifts)",
+GS_ELSE_CHAINS = Vector(
+    "msvc x64 /GS, nested else chains",
+    "constructed: an if/else chain three levels deep before the check",
     _rows(
         (0, VD, "void var_48"),
         (0, VI, "int64_t rax_1 = __security_cookie ^ &var_48", COOKIE),
-        (0, VI, "uint128_t zmm1 = zx.o(*(arg2 + 4))"),
-        (0, VD, "TIME_FIELDS TimeFields"),
-        (0, AS, "TimeFields.Milliseconds = 0"),
-        (0, AS, "TimeFields.Weekday = 0"),
-        (0, AS, "TimeFields.Year = arg2[1]"),
-        (0, AS, "TimeFields.Second = zx.w(arg2[4].b)"),
-        (0, VI, "uint64_t result = zx.q(*arg2)"),
-        (0, AS, "zmm1 = _mm_unpacklo_epi8(zmm1, 0)", ("_mm_unpacklo_epi8",)),
-        (0, AS, "TimeFields.Month = zmm1.w"),
-        (0, AS, "TimeFields.Day = zmm1:2.w"),
-        (0, AS, "TimeFields.Hour = zmm1:4.w"),
-        (0, AS, "TimeFields.Minute = zmm1:6.w"),
-        (0, IF, "if ((result.w u>> 0xc).b u> 1)"),
-        (1, AS, "*arg3 = 0"),
+        (0, VI, "uint64_t result = zx.q(*arg1)"),
+        (0, VD, "int32_t kind"),
+        (0, IF, "if (result.b == 1)"),
+        (1, AS, "kind = 0x10"),
         (0, ELSE, "else"),
-        (1, AS, "result.w <<= 4"),
-        (1, AS, "result.w s>>= 4"),
-        (1, IF, "if (result.w + 0x5a0 u> 0xb40 && result.w != 0xf801)"),
-        (2, AS, "*arg3 = 0"),
+        (1, IF, "if (result.b == 2)"),
+        (2, AS, "kind = 0x20"),
         (1, ELSE, "else"),
-        (2, AS, "result = RtlTimeFieldsToTime(&TimeFields, arg3)", ("RtlTimeFieldsToTime",)),
-        (2, IF, "if (result.b == 0)"),
-        (3, AS, "*arg3 = 0"),
+        (2, IF, "if (result.b == 3)"),
+        (3, AS, "kind = 0x30"),
         (2, ELSE, "else"),
-        (3, VI, "int64_t r8 = *arg3"),
-        (3, VI, "int64_t rdx_3 = ((zx.q(*(arg2 + 9)) * 0x64 + zx.q(arg2[5].b)) * 0x64 + zx.q(*(arg2 + 0xb))) * 0xa"),
-        (3, AS, "*arg3 = rdx_3 + r8"),
-        (3, VI, "int16_t result_1 = *arg2"),
-        (3, AS, "result = zx.q(result_1)"),
-        (3, AS, "result.w u>>= 0xc"),
-        (3, IF, "if (result.b == 1)"),
-        (4, VI, "int16_t result_2 = result_1 << 4"),
-        (4, AS, "result = zx.q(result_2)"),
-        (4, AS, "result.w s>>= 4"),
-        (4, IF, "if (result.w != 0xf801)"),
-        (5, AS, "result = sx.q(neg.d(sx.d(result_2) s>> 4))"),
-        (5, AS, "*arg3 = result * 0x23c34600 + rdx_3 + r8"),
+        (3, AS, "result = convert(arg1, arg2)", ("convert",)),
+        (3, IF, "if (result.d s< 0)"),
+        (4, AS, "kind = 0"),
+        (3, ELSE, "else"),
+        (4, AS, "kind = result.d << 4"),
+        (0, AS, "*arg2 = kind"),
         (0, CALL, "__security_check_cookie(rax_1 ^ &var_48)", CHECK),
         (0, RET, "return result"),
     ),
-    frozenset({0, 1, 39}),
-    {"MSVC_GS": frozenset({0, 1, 39})},
+    frozenset({0, 1, 19}),
+    {"MSVC_GS": frozenset({0, 1, 19})},
 )
 
-UDF_DETERMINE_MEDIA_TYPE = Vector(
-    "UdfDetermineMediaType",
-    "udfs.sys 0x140032cc0 (do/while, labels, check after a label)",
+GS_LOOPS_AND_LABELS = Vector(
+    "msvc x64 /GS, do/while, a goto and a check after a label",
+    "constructed: a goto out of a do/while to a label right before the check",
     _rows(
         (0, VD, "void var_258"),
         (0, VI, "int64_t rax_1 = __security_cookie ^ &var_258", COOKIE),
         (0, VI, "uint32_t result = 0"),
-        (0, VI, "int16_t result_1 = 0"),
-        (0, IF, "if (arg2->DeviceType == 2)"),
-        (1, AS, "*arg3 = 0"),
+        (0, IF, "if (arg2 != 0)"),
         (1, VD, "void var_218"),
-        (1, AS, "result = UdfGetConfiguration(arg1, arg2, 0, &var_218, 0x200)", ("UdfGetConfiguration",)),
+        (1, AS, "result = fetch_table(arg1, &var_218, 0x200)", ("fetch_table",)),
         (1, IF, "if (result s>= 0)"),
-        (2, VD, "void var_20c"),
-        (2, VI, "char* rdx = &var_20c"),
-        (2, VD, "char var_20d"),
-        (2, VI, "int32_t i_1 = zx.d(var_20d) & 0xfffffffc"),
-        (2, IF, "if (i_1 u> 0)"),
-        (3, VD, "int32_t i"),
-        (3, DO, "do"),
-        (4, IF, "if ((rdx[2] & 1) != 0)"),
-        (5, VI, "uint64_t r8 = 0"),
-        (5, AS, "result_1.b = rdx[1]"),
-        (5, AS, "result_1:1.b = *rdx"),
-        (5, WHILE, "while (true)"),
-        (6, AS, "result = zx.d(result_1)"),
-        (6, IF, "if (*(&ProfileToUdfTypeMap + (r8 << 3)) == result)", ("ProfileToUdfTypeMap",)),
-        (7, AS, "result = *((r8 << 3) + 0x1400204b4)"),
-        (7, AS, "*arg3 = result"),
-        (7, BREAK, "break"),
-        (6, AS, "r8 = zx.q(r8.d + 1)"),
-        (6, IF, "if (r8.d u>= 0x22)"),
-        (7, GOTO, "goto label_140032d56"),
-        (5, GOTO, "goto label_140032d75"),
-        (4, LABEL, "label_140032d56:"),
-        (4, AS, "rdx = &rdx[4]"),
-        (4, AS, "i = i_1"),
-        (4, AS, "i_1 -= 4"),
-        (3, DO_END, "while (i != 4)"),
-        (1, IF, "if (*arg3 == 0)"),
-        (2, AS, "*arg3 = 0x80"),
+        (2, VI, "char* entry = &var_218"),
+        (2, VI, "int32_t left = arg3"),
+        (2, DO, "do"),
+        (3, IF, "if ((*entry & 1) != 0)"),
+        (4, AS, "result = zx.d(entry[1])"),
+        (4, GOTO, "goto label_found"),
+        (3, AS, "entry = &entry[4]"),
+        (3, AS, "left -= 1"),
+        (2, DO_END, "while (left != 0)"),
+        (1, AS, "*arg4 = 0x80"),
         (0, ELSE, "else"),
-        (1, AS, "*arg3 = 7"),
-        (0, LABEL, "label_140032d75:"),
+        (1, AS, "*arg4 = 7"),
+        (0, LABEL, "label_found:"),
         (0, CALL, "__security_check_cookie(rax_1 ^ &var_258)", CHECK),
         (0, RET, "return result"),
     ),
-    frozenset({0, 1, 40}),
-    {"MSVC_GS": frozenset({0, 1, 40})},
+    frozenset({0, 1, 20}),
+    {"MSVC_GS": frozenset({0, 1, 20})},
 )
 
-UDF_QUERY_DIRECTORY = Vector(
-    "UdfQueryDirectory (excerpt)",
-    "udfs.sys 0x140054bd0, consecutive excerpts: the cookie flows into the tail-merged epilogue "
-    "sub_140054cc0, so nothing may be hidden",
+GS_SHARED_EPILOGUE_CALLER = Vector(
+    "msvc x64 /GS, cookie passed to a shared epilogue",
+    "constructed: the cookie flows into the tail-merged epilogue sub_140002cc0, so nothing may be hidden",
     _rows(
         (0, VD, "void var_2f8"),
         (0, VI, "int64_t rax_1 = __security_cookie ^ &var_2f8", COOKIE),
-        (0, VI, "void* r14 = arg4"),
-        (0, VI, "void* var_210 = arg4"),
-        (0, VI, "IRP* var_260 = arg3"),
-        (0, VI, "void* var_1e8 = arg5"),
-        (0, VI, "void* var_208 = arg6"),
+        (0, VI, "void* context = arg4"),
         (0, VD, "void var_1d8"),
         (0, CALL, "memset(&var_1d8, 0, 0x188)", ("memset",)),
-        (0, VI, "char var_2b5 = 0"),
-        (0, VI, "char var_2b8 = 0"),
-        (0, VI, "char i = 0"),
-        (0, VI, "char var_2b6 = 0"),
-        (0, VI, "int32_t rcx_1 = *(arg5 + 0x18)"),
-        (0, VI, "int32_t var_200 = rcx_1"),
-        (0, VD, "int32_t r13"),
-        (0, IF, "if (rcx_1 == 1)"),
-        (1, AS, "r13 = 0x40"),
+        (0, VI, "int32_t mode = *(arg3 + 0x18)"),
+        (0, VD, "int32_t flags"),
+        (0, IF, "if (mode == 1)"),
+        (1, AS, "flags = 0x40"),
         (0, ELSE, "else"),
-        (1, IF, "if (rcx_1 == 2)"),
-        (2, AS, "r13 = 0x44"),
-        (1, ELSE, "else"),
-        (2, IF, "if (rcx_1 == 3)"),
-        (3, AS, "r13 = 0x5e"),
-        (2, ELSE, "else"),
-        (3, IF, "if (rcx_1 == 0xc)"),
-        (4, AS, "r13 = 0xc"),
-        (3, ELSE, "else"),
-        (4, IF, "if (rcx_1 == 0x25)"),
-        (5, AS, "r13 = 0x68"),
-        (4, ELSE, "else"),
-        (5, IF, "if (rcx_1 != 0x26)"),
-        (6, CALL, "UdfCompleteRequest(r14, arg3, 0xc0000003)", ("UdfCompleteRequest",)),
-        (6, TAIL, "return sub_140054cc0(rax_1, arg11, arg10, arg9, arg8, arg1, arg2, arg7) __tailcall", ("sub_140054cc0",)),
-        (5, AS, "r13 = 0x50"),
-        (0, VI, "int32_t var_2a4 = r13"),
-        (0, CALL, "UdfCleanupCompoundDirContext(r14, &var_1d8)", ("UdfCleanupCompoundDirContext",)),
-        (0, IF, "if ((r15_1 u>> 0x1e).b != 3)"),
-        (1, VD, "void* gsbase"),
-        (1, VI, "int64_t r14_4 = *(gsbase + 0x188)"),
-        (1, VI, "void* rcx_63 = *(arg6 + 0x88)"),
-        (1, IF, "if (r14_4 != *(rcx_63 + 0x40))"),
-        (2, CALL, "ExAcquireFastMutex(*(rcx_63 + 0x50) + 0xd8)", ("ExAcquireFastMutex",)),
-        (2, AS, "*(*(arg6 + 0x88) + 0x40) = r14_4"),
-        (1, AS, "r14 = arg4"),
-        (0, CALL, "ExReleaseResourceLite(*(*(arg6 + 0x88) + 0x50) + 8)", ("ExReleaseResourceLite",)),
-        (0, AS, "arg3->IoStatus.Information = zx.q(rsi_1)"),
-        (0, CALL, "UdfCompleteRequest(r14, arg3, r15_1)", ("UdfCompleteRequest",)),
-        (0, TAIL, "return sub_140054cc0(rax_1, arg11, arg10, arg9, arg8, arg1, arg2, arg7) __tailcall", ("sub_140054cc0",)),
+        (1, IF, "if (mode != 2)"),
+        (2, CALL, "complete_request(context, arg2, 0xc0000003)", ("complete_request",)),
+        (2, TAIL, "return sub_140002cc0(rax_1, arg1, arg2) __tailcall", ("sub_140002cc0",)),
+        (1, AS, "flags = 0x44"),
+        (0, CALL, "process_entries(context, &var_1d8, flags)", ("process_entries",)),
+        (0, CALL, "complete_request(context, arg2, 0)", ("complete_request",)),
+        (0, TAIL, "return sub_140002cc0(rax_1, arg1, arg2) __tailcall", ("sub_140002cc0",)),
     ),
     frozenset(),
     {},
 )
 
-SHARED_EPILOGUE = Vector(
-    "sub_140054cc0",
-    "udfs.sys 0x140054cc0: the shared epilogue itself; hiding its only statement would empty the function",
+GS_SHARED_EPILOGUE = Vector(
+    "sub_140002cc0",
+    "constructed: a shared epilogue whose only statement is the check; hiding it would empty the function",
     _rows((0, CALL, "__security_check_cookie(arg1 ^ &__return_addr)", CHECK)),
     frozenset(),
     {},
 )
 
-GS_HANDLER_CHECK_COMMON = Vector(
+GS_RUNTIME_ROUTINE = Vector(
     "__GSHandlerCheckCommon",
-    "udfs.sys 0x14001c034: a /GS runtime routine (left untouched by name)",
+    "constructed body under a /GS runtime routine's name: left untouched because of the name",
     _rows(
-        (0, VI, "int32_t rax = *arg3"),
-        (0, VD, "int64_t r9_2"),
-        (0, IF, "if ((rax.b & 4) == 0)"),
-        (1, AS, "r9_2 = arg1"),
-        (0, ELSE, "else"),
-        (1, AS, "r9_2 = (sx.q(arg3[1]) + arg1) & sx.q(neg.d(arg3[2]))"),
-        (0, VI, "int64_t rdi = *(sx.q(rax & 0xfffffff8) + r9_2)"),
-        (0, VI, "char* rcx_3 = zx.q(*(*(arg2 + 0x10) + 8)) + *(arg2 + 8)"),
-        (0, VD, "uint64_t result"),
-        (0, IF, "if ((*rcx_3 & 7) u>= 3)"),
-        (1, AS, "result = __GetV3FrameOffset<struct __gshandler_internal::_GsFailureOnError>(rcx_3)"),
-        (0, ELSE, "else"),
-        (1, VI, "uint64_t rax_6 = zx.q(rcx_3[3])"),
-        (1, AS, "result = (rax_6.b & 0xf) == 0 ? 0 : rax_6 & 0xfffffffffffffff0"),
-        (0, CALL, "__security_check_cookie((result + arg1) ^ rdi)", CHECK),
+        (0, VI, "int64_t frame = arg1"),
+        (0, VI, "int32_t flags = *arg3"),
+        (0, IF, "if ((flags & 4) != 0)"),
+        (1, AS, "frame = (sx.q(arg3[1]) + arg1) & -0x10"),
+        (0, VI, "int64_t saved = *(sx.q(flags & 0xfffffff8) + frame)"),
+        (0, VI, "uint64_t result = zx.q(*(arg2 + 8))"),
+        (0, CALL, "__security_check_cookie(saved ^ (result + frame))", CHECK),
         (0, RET, "return result"),
     ),
     frozenset(),
-    {"MSVC_GS": frozenset({14})},
+    {"MSVC_GS": frozenset({6})},
     function_name="__GSHandlerCheckCommon",
 )
 
-SECURITY_CHECK_COOKIE = Vector(
+GS_CHECK_ROUTINE = Vector(
     "__security_check_cookie",
-    "udfs.sys 0x14001c150: the check routine itself",
+    "constructed body for the check routine itself (compare with the cookie, report a mismatch)",
     _rows(
-        (0, IF, "if (arg1 == __security_cookie && (rol.q(arg1, 0x10).w & 0xffff) == 0)", COOKIE),
-        (1, RET, "return "),
-        (0, TAIL, "noreturn __report_gsfailure() __tailcall", ("__report_gsfailure",)),
+        (0, IF, "if (arg1 != __security_cookie)", COOKIE),
+        (1, CALL, "__report_gsfailure(arg1)", ("__report_gsfailure",)),
+        (1, NORET, "noreturn"),
+        (0, RET, "return "),
     ),
     frozenset(),
     {},
     function_name="__security_check_cookie",
 )
 
-RTL_RAISE_STATUS = Vector(
-    "RtlRaiseStatus",
-    "ntoskrnl.exe 0x1402a7210 (noreturn function: cookie setup without a check, alloca probe)",
+GS_NORETURN_WITH_PROBE = Vector(
+    "msvc x64 /GS, a function that never returns, with a stack probe",
+    "constructed: cookie setup without a check (the function never returns) and an alloca probe",
     _rows(
         (0, VI, "int64_t var_18 = arg2"),
-        (0, VI, "int64_t var_20 = arg1"),
         (0, VD, "int32_t var_e8"),
         (0, VI, "int64_t var_38 = __security_cookie ^ &var_e8", COOKIE),
-        (0, VD, "uint128_t var_bc[0x8]"),
-        (0, CALL, "memset(&var_bc, 0, 0x7c)", ("memset",)),
-        (0, VI, "int32_t var_d8 = arg4"),
-        (0, VI, "int64_t var_d0 = 0"),
-        (0, VI, "int32_t var_c0 = 0"),
-        (0, VI, "int32_t var_d4 = 0x81"),
-        (0, VI, "int64_t var_c8 = -1"),
-        (0, VI, "int64_t rax_2 = RtlGetEnabledExtendedFeatures(0x80000)", ("RtlGetEnabledExtendedFeatures",)),
-        (0, VI, "int64_t rsi_1 = sbb.q(arg2, arg2, rax_2 != 0) & 0x80000"),
-        (0, VI, "int32_t rbx_3 = (sbb.d(0x80000, 0x80000, rax_2 != 0) & 0x40) + 0x10000b"),
-        (0, IF, "if (KiKernelCetEnabled != 0)", ("KiKernelCetEnabled",)),
-        (1, AS, "rbx_3 = (sbb.d(rbx_3, rbx_3, rax_2 != 0) & 0x40) + 0x10008b"),
+        (0, VI, "int32_t code = arg1"),
         (0, AS, "var_e8 = 0"),
-        (0, CALL, "RtlGetExtendedContextLength2(rbx_3, &var_e8, rsi_1)", ("RtlGetExtendedContextLength2",)),
-        (0, VI, "uint64_t rax_4 = zx.q(var_e8)"),
-        (0, VI, "int64_t rcx_5 = rax_4 + 0xf"),
-        (0, IF, "if (rcx_5 u<= rax_4)"),
-        (1, AS, "rcx_5 = 0xffffffffffffff0"),
-        (0, VI, "int64_t rcx_6 = rcx_5 & 0xfffffffffffffff0"),
-        (0, CALL, "__chkstk(rcx_6)", ("__chkstk",)),
+        (0, CALL, "query_context_size(code, &var_e8)", ("query_context_size",)),
+        (0, VI, "uint64_t size = (zx.q(var_e8) + 0xf) & 0xfffffffffffffff0"),
+        (0, CALL, "__chkstk(size)", ("__chkstk",)),
         (0, VD, "void var_108"),
-        (0, VI, "uint64_t r8_2 = RtlInitializeExtendedContext2(&var_108 - rcx_6 + 0x20, rbx_3, &var_e8, rsi_1)", ("RtlInitializeExtendedContext2",)),
-        (0, VI, "char i_1 = 1"),
-        (0, VD, "int32_t rax_6"),
-        (0, VD, "int64_t rdx_3"),
-        (0, VD, "char i"),
+        (0, VI, "void* context = &var_108 - size + 0x20"),
+        (0, CALL, "fill_context(context, code, var_18)", ("fill_context",)),
+        (0, VD, "char again"),
         (0, DO, "do"),
-        (1, AS, "r8_2.b = i_1"),
-        (1, AS, "rax_6, rdx_3, r8_2 = RtlRaiseNoncontinuableException(&var_d8, &var_108 - rcx_6 + 0x20, r8_2)", ("RtlRaiseNoncontinuableException",)),
-        (1, AS, "i = i_1"),
-        (1, AS, "i_1 -= 1"),
-        (0, DO_END, "while (i == 1)"),
-        (0, CALL, "RtlRaiseStatus(&var_108 - rcx_6 + 0x20, rsi_1, rdx_3, rax_6)", ("RtlRaiseStatus",)),
+        (1, AS, "again = raise_exception(context, code)", ("raise_exception",)),
+        (0, DO_END, "while (again != 0)"),
+        (0, CALL, "terminate_process(code)", ("terminate_process",)),
         (0, NORET, "noreturn"),
     ),
-    frozenset({3, 23}),
-    {"MSVC_GS": frozenset({3}), "CHKSTK": frozenset({23})},
+    frozenset({2, 7}),
+    {"MSVC_GS": frozenset({2}), "CHKSTK": frozenset({7})},
 )
 
-BSEARCH = Vector(
-    "bsearch",
-    "ntoskrnl.exe 0x14054b320 (CFG check before an indirect call through arg5)",
+CFG_CHECKED_CALLBACK = Vector(
+    "msvc x64 /guard:cf, check before calls through a callback",
+    "constructed: _guard_check_icall on the callback argument, then a loop that calls it",
     _rows(
-        (0, VI, "uint64_t rsi = arg3"),
-        (0, VI, "int64_t rbx = arg2"),
-        (0, VD, "int64_t var_48_1"),
-        (0, IF, "if (arg2 != 0)"),
-        (1, IF, "if (arg4 != 0 && arg5 != 0)"),
-        (2, GOTO, "goto label_14054b371"),
-        (1, AS, "var_48_1 = 0"),
-        (0, ELSE, "else"),
-        (1, IF, "if (arg3 != 0 || arg4 == 0 || arg5 == 0)"),
-        (2, AS, "var_48_1 = 0"),
-        (1, ELSE, "else"),
-        (2, LABEL, "label_14054b371:"),
-        (2, VI, "int64_t rdi_3 = (arg3 - 1) * arg4 + rbx"),
-        (2, CALL, "_guard_check_icall(arg5)", ("_guard_check_icall",)),
-        (2, WHILE, "while (rbx u<= rdi_3)"),
-        (3, IF, "if (rsi u< 2)"),
-        (4, IF, "if (rsi == 0)"),
-        (5, BREAK, "break"),
-        (4, IF, "if (arg5(arg1, rbx) != 0)"),
-        (5, RET, "return 0"),
-        (4, RET, "return rbx"),
-        (3, VI, "uint64_t r13_2 = rsi u>> 1"),
-        (3, VI, "bool cond:0_1 = (rsi.b & 1) != 0"),
-        (3, AS, "rsi = r13_2 - 1"),
-        (3, IF, "if (cond:0_1)"),
-        (4, AS, "rsi = r13_2"),
-        (3, VI, "int64_t r15_3 = rsi * arg4 + rbx"),
-        (3, VI, "int32_t rax_2 = arg5(arg1, r15_3)"),
-        (3, IF, "if (rax_2 == 0)"),
-        (4, RET, "return r15_3"),
-        (3, IF, "if (rax_2 s>= 0)"),
-        (4, AS, "rbx = r15_3 + arg4"),
-        (4, AS, "rsi = r13_2"),
-        (3, ELSE, "else"),
-        (4, AS, "rdi_3 = r15_3 - arg4"),
+        (0, VI, "int64_t entry = arg1"),
+        (0, VI, "int64_t last = arg1 + (arg2 - 1) * arg3"),
+        (0, IF, "if (arg4 == 0)"),
+        (1, RET, "return 0"),
+        (0, CALL, "_guard_check_icall(arg4)", ("_guard_check_icall",)),
+        (0, WHILE, "while (entry u<= last)"),
+        (1, VI, "int32_t found = arg4(entry, arg5)"),
+        (1, IF, "if (found != 0)"),
+        (2, RET, "return entry"),
+        (1, AS, "entry += arg3"),
         (0, RET, "return 0"),
     ),
-    frozenset({13}),
-    {"CFG": frozenset({13})},
+    frozenset({4}),
+    {"CFG": frozenset({4})},
 )
 
-WPP_SF_D = Vector(
-    "WPP_SF_D",
-    "udfs.sys 0x14000c0c4: Binary Ninja already resolved the _guard_dispatch_icall call",
+PLAIN_FORWARDER = Vector(
+    "forward_message",
+    "constructed: a function without any boilerplate",
     _rows(
         (0, VI, "int32_t arg_20 = arg4"),
-        (0, RET, "return pfnWppTraceMessage(arg1, 0x2b, arg3, zx.q(arg2), &arg_20, 4, 0)", ("pfnWppTraceMessage",)),
+        (0, RET, "return log_message(arg1, 0x2b, arg3, zx.q(arg2), &arg_20, 4, 0)", ("log_message",)),
     ),
     frozenset(),
     {},
 )
 
-DARWIN_DOC_EXAMPLE = Vector(
-    "documentation example",
-    "Binary Ninja docs, dev/bnil-hlil.html 'AST and Non-AST Forms' (macOS AArch64): the canary "
-    "comparison guards the real return; the guard is folded, the return stays one level up",
+DARWIN_ARM64_GUARD = Vector(
+    "macos arm64, guard symbol and a probe inside an expression",
+    "constructed (clang -fstack-protector on macOS): the canary comparison guards the real return; the guard "
+    "is folded, the return stays one level up, the probe inside the expression stays",
     _rows(
         (0, VI, "int64_t x8 = *___stack_chk_guard", ("___stack_chk_guard",)),
-        (0, CALL, "_strlen(*arg2)", ("_strlen",)),
-        (0, VD, "void var_20"),
-        (0, VI, "void* __s = &var_20 - ((___chkstk_darwin() + 0xf) & 0xfffffffffffffff0)", ("___chkstk_darwin",)),
-        (0, CALL, '__builtin_strcpy(__s, "Hello, world!\\n")'),
-        (0, VI, "uint64_t result = _strlen(__s)", ("_strlen",)),
+        (0, VD, "void var_30"),
+        (0, VI, "void* buffer = &var_30 - ((___chkstk_darwin() + 0xf) & 0xfffffffffffffff0)", ("___chkstk_darwin",)),
+        (0, CALL, '_snprintf(buffer, arg1, "%s", arg2)', ("_snprintf",)),
+        (0, VI, "uint64_t result = _parse_line(buffer)", ("_parse_line",)),
         (0, IF, "if (*___stack_chk_guard == x8)", ("___stack_chk_guard",)),
         (1, RET, "return result"),
         (0, CALL, "___stack_chk_fail()", ("___stack_chk_fail",)),
         (0, NORET, "noreturn"),
     ),
-    frozenset({0, 6, 8, 9}),
-    {"GCC_STACK_PROTECTOR": frozenset({0, 6, 8, 9})},
-    unwrapped=frozenset({6}),
+    frozenset({0, 5, 7, 8}),
+    {"GCC_STACK_PROTECTOR": frozenset({0, 5, 7, 8})},
+    unwrapped=frozenset({5}),
 )
 
-MSVC_X86_PRINTMESSAGE = Vector(
-        "msvc x86 printmessage",
-        "Windows 11 SysWOW64 findstr.exe 0x40511c (MSVC x86 /GS, PDB names): __alloca_probe frame probe, "
-        "cookie XOR &__saved_ebp, fastcall check of a reloaded register",
-        _rows(
-            (0, CALL, "__alloca_probe(0x300c)", ("__alloca_probe",)),
-            (0, VD, "int32_t __saved_ebp"),
-            (0, VI, "int32_t var_8 = ___security_cookie ^ &__saved_ebp", ("___security_cookie",)),
-            (0, VD, "int32_t edi"),
-            (0, VI, "int32_t var_c = edi"),
-            (0, VD, "void arg_c"),
-            (0, VI, "char* Arguments = &arg_c"),
-            (0, VD, "char var_1008[0xfe0]"),
-            (0, VI, "uint32_t BytesInMultiByteString = _FormatMessageA@28(FORMAT_MESSAGE_FROM_HMODULE, 0, arg2, 0, &var_1008, 0x1000, &Arguments)", ("_FormatMessageA@28",)),
-            (0, VI, "uint32_t BytesInMultiByteString_1 = BytesInMultiByteString"),
-            (0, VD, "void UnicodeString"),
-            (0, IF, "if (BytesInMultiByteString == 0)"),
-            (1, CALL, "_DbgPrint(\"FormatMessage failed: %d\\n\", _GetLastError@0())", ("_DbgPrint", "_GetLastError@0")),
-            (0, ELSE, "else"),
-            (1, IF, "if (_RtlMultiByteToUnicodeN@20(&UnicodeString, 0x2000, &BytesInMultiByteString_1, &var_1008, BytesInMultiByteString) s< STATUS_SUCCESS)", ("_RtlMultiByteToUnicodeN@20",)),
-            (2, CALL, "_DbgPrint(\"Failure to convert MultiByte to Unicode: %d\\n\", _GetLastError@0())", ("_DbgPrint", "_GetLastError@0")),
-            (1, ELSE, "else"),
-            (2, VD, "NTSTATUS eax_3"),
-            (2, VD, "int32_t ecx_1"),
-            (2, VD, "int32_t edx_1"),
-            (2, "HLIL_ASSIGN_UNPACK", "eax_3, ecx_1, edx_1 = _RtlUnicodeToOemN@20(&var_1008, 0xfff, &BytesInMultiByteString_1, &UnicodeString, BytesInMultiByteString_1)", ("_RtlUnicodeToOemN@20",)),
-            (2, IF, "if (eax_3 s< STATUS_SUCCESS)"),
-            (3, CALL, "_DbgPrint(\"Failure to convert Unicode to Oem: %d\\n\", _GetLastError@0())", ("_DbgPrint", "_GetLastError@0")),
-            (2, ELSE, "else"),
-            (3, VI, "uint32_t BytesInMultiByteString_2 = BytesInMultiByteString_1"),
-            (3, IF, "if (BytesInMultiByteString_2 u>= 0x1000)"),
-            (4, CALL, "___report_rangecheckfailure(BytesInMultiByteString_2, edx_1, ecx_1, arg1, 0x1000)", ("___report_rangecheckfailure",)),
-            (4, NORET, "noreturn"),
-            (3, AS, "var_1008[BytesInMultiByteString_2] = 0"),
-            (3, CALL, "_fprintf(arg1, \"%s\", &var_1008)", ("_fprintf",)),
-            (0, VD, "int32_t entry_esi"),
-            (0, CALL, "@__security_check_cookie@4(entry_esi ^ &__saved_ebp)", ("@__security_check_cookie@4",)),
-        ),
-        frozenset({0, 1, 2, 30, 31}),
-        {"MSVC_GS": frozenset({1, 2, 30, 31}), "CHKSTK": frozenset({0})},
-    )
-
-MSVC_X64_PRINTMESSAGE = Vector(
-        "msvc x64 printmessage",
-        "Windows 11 System32 findstr.exe 0x140004564 (MSVC x64 /GS, PDB names): __chkstk with the frame size",
-        _rows(
-            (0, VI, "unsigned long arg_10 = arg2"),
-            (0, VD, "int64_t entry_r8"),
-            (0, VI, "int64_t arg_18 = entry_r8"),
-            (0, VD, "int64_t r9"),
-            (0, VI, "int64_t arg_20 = r9"),
-            (0, CALL, "__chkstk(0x3068)", ("__chkstk",)),
-            (0, VD, "void var_3078"),
-            (0, VI, "int64_t rax_1 = __security_cookie ^ &var_3078", COOKIE),
-            (0, VI, "char* Arguments = &arg_18"),
-            (0, VD, "char var_3028[0xb0]"),
-            (0, VI, "PSTR lpBuffer = &var_3028"),
-            (0, VI, "uint32_t rax_2 = FormatMessageA(FORMAT_MESSAGE_FROM_HMODULE, nullptr, arg2, 0, lpBuffer, 0x1000, &Arguments)", ("FormatMessageA",)),
-            (0, VI, "uint32_t var_3038 = rax_2"),
-            (0, IF, "if (rax_2 == 0)"),
-            (1, CALL, "DbgPrint(\"FormatMessage failed: %d\\n\", zx.q(GetLastError()))", ("DbgPrint", "GetLastError")),
-            (0, ELSE, "else"),
-            (1, AS, "lpBuffer.d = rax_2"),
-            (1, VD, "void UnicodeString"),
-            (1, IF, "if (RtlMultiByteToUnicodeN(&UnicodeString, 0x2000, &var_3038, &var_3028, lpBuffer.d) s< STATUS_SUCCESS)", ("RtlMultiByteToUnicodeN",)),
-            (2, CALL, "DbgPrint(\"Failure to convert MultiByte to Unicode: %d\\n\", zx.q(GetLastError()))", ("DbgPrint", "GetLastError")),
-            (1, ELSE, "else"),
-            (2, AS, "lpBuffer.d = var_3038"),
-            (2, IF, "if (RtlUnicodeToOemN(&var_3028, 0xfff, &var_3038, &UnicodeString, lpBuffer.d) s< STATUS_SUCCESS)", ("RtlUnicodeToOemN",)),
-            (3, CALL, "DbgPrint(\"Failure to convert Unicode to Oem: %d\\n\", zx.q(GetLastError()))", ("DbgPrint", "GetLastError")),
-            (2, ELSE, "else"),
-            (3, VI, "uint64_t rax_6 = zx.q(var_3038)"),
-            (3, IF, "if (rax_6 u>= 0x1000)"),
-            (4, CALL, "__report_rangecheckfailure()", ("__report_rangecheckfailure",)),
-            (4, NORET, "noreturn"),
-            (3, AS, "var_3028[rax_6] = 0"),
-            (3, CALL, "fprintf(arg1, \"%s\", &var_3028)", ("fprintf",)),
-            (0, CALL, "__security_check_cookie(rax_1 ^ &var_3078)", CHECK),
-        ),
-        frozenset({5, 6, 7, 31}),
-        {"MSVC_GS": frozenset({6, 7, 31}), "CHKSTK": frozenset({5})},
-    )
-
-MSVC_X86_CFG_RELEASE = Vector(
-    "msvc x86 ComPtr InternalRelease",
-    "Windows 11 SysWOW64 cmd.exe 0x4312c7 (MSVC x86 /guard:cf): Binary Ninja drops the ___guard_check_icall_fptr "
-    "call itself, the indirect call stays",
+MSVC_X86_PROBE = Vector(
+    "msvc x86 /GS, probe and fastcall check",
+    "constructed (MSVC x86 /GS): __alloca_probe frame probe, cookie XOR &__saved_ebp, fastcall check of a "
+    "reloaded register",
     _rows(
-        (0, VI, "int32_t* edx = *this"),
-        (0, IF, "if (edx == 0)"),
+        (0, CALL, "__alloca_probe(0x2010)", ("__alloca_probe",)),
+        (0, VD, "int32_t __saved_ebp"),
+        (0, VI, "int32_t var_8 = ___security_cookie ^ &__saved_ebp", ("___security_cookie",)),
+        (0, VD, "char var_2008[0x2000]"),
+        (0, VI, "int32_t length = _read_input(arg1, &var_2008, 0x2000)", ("_read_input",)),
+        (0, IF, "if (length s<= 0)"),
+        (1, CALL, "_report_error(\"read failed: %d\\n\", length)", ("_report_error",)),
+        (0, ELSE, "else"),
+        (1, IF, "if (length u>= 0x2000)"),
+        (2, CALL, "___report_rangecheckfailure()", ("___report_rangecheckfailure",)),
+        (2, NORET, "noreturn"),
+        (1, AS, "var_2008[length] = 0"),
+        (1, CALL, "_print_text(arg2, &var_2008)", ("_print_text",)),
+        (0, VD, "int32_t entry_esi"),
+        (0, CALL, "@__security_check_cookie@4(entry_esi ^ &__saved_ebp)", ("@__security_check_cookie@4",)),
+    ),
+    frozenset({0, 1, 2, 13, 14}),
+    {"MSVC_GS": frozenset({1, 2, 13, 14}), "CHKSTK": frozenset({0})},
+)
+
+MSVC_X64_PROBE = Vector(
+    "msvc x64 /GS, probe with the frame size",
+    "constructed (MSVC x64 /GS): __chkstk with the frame size before the cookie setup",
+    _rows(
+        (0, VI, "int64_t arg_18 = arg3"),
+        (0, CALL, "__chkstk(0x3040)", ("__chkstk",)),
+        (0, VD, "void var_3058"),
+        (0, VI, "int64_t rax_1 = __security_cookie ^ &var_3058", COOKIE),
+        (0, VD, "char var_3028[0x3000]"),
+        (0, VI, "uint32_t length = read_input(arg1, &var_3028, 0x3000)", ("read_input",)),
+        (0, IF, "if (length == 0)"),
+        (1, CALL, "report_error(\"read failed: %d\\n\", zx.q(last_error()))", ("report_error", "last_error")),
+        (0, ELSE, "else"),
+        (1, IF, "if (length u>= 0x3000)"),
+        (2, CALL, "__report_rangecheckfailure()", ("__report_rangecheckfailure",)),
+        (2, NORET, "noreturn"),
+        (1, AS, "var_3028[length] = 0"),
+        (1, CALL, "print_text(arg2, &var_3028, arg_18)", ("print_text",)),
+        (0, CALL, "__security_check_cookie(rax_1 ^ &var_3058)", CHECK),
+    ),
+    frozenset({1, 2, 3, 14}),
+    {"MSVC_GS": frozenset({2, 3, 14}), "CHKSTK": frozenset({1})},
+)
+
+MSVC_X86_CFG_ELIDED = Vector(
+    "msvc x86 /guard:cf without a visible check",
+    "constructed: an indirect call whose check call does not appear in the HLIL; the call stays",
+    _rows(
+        (0, VI, "int32_t* ecx = *(arg1 + 0xc)"),
+        (0, IF, "if (ecx == 0)"),
         (1, RET, "return 0"),
-        (0, AS, "*this = 0"),
-        (0, RET, "return (*(*edx + 8))(edx)"),
+        (0, AS, "*(arg1 + 0xc) = 0"),
+        (0, RET, "return (*(*ecx + 4))(ecx, arg2)"),
     ),
     frozenset(),
     {},
 )
 
-REAL_VECTORS = (
-    UDF_QUICK_GROW_SESSION,
-    UDF_IS_8DOT3_NAME,
-    UDF_QUERY_FREE_BLOCKS,
-    UDF_CONVERT_UDF_TIME,
-    UDF_DETERMINE_MEDIA_TYPE,
-    UDF_QUERY_DIRECTORY,
-    SHARED_EPILOGUE,
-    GS_HANDLER_CHECK_COMMON,
-    SECURITY_CHECK_COOKIE,
-    RTL_RAISE_STATUS,
-    BSEARCH,
-    WPP_SF_D,
-    DARWIN_DOC_EXAMPLE,
-    MSVC_X86_PRINTMESSAGE,
-    MSVC_X64_PRINTMESSAGE,
-    MSVC_X86_CFG_RELEASE,
+FUNCTION_VECTORS = (
+    GS_BASIC,
+    GS_COOKIE_REUSED,
+    GS_IF_ELSE,
+    GS_ELSE_CHAINS,
+    GS_LOOPS_AND_LABELS,
+    GS_SHARED_EPILOGUE_CALLER,
+    GS_SHARED_EPILOGUE,
+    GS_RUNTIME_ROUTINE,
+    GS_CHECK_ROUTINE,
+    GS_NORETURN_WITH_PROBE,
+    CFG_CHECKED_CALLBACK,
+    PLAIN_FORWARDER,
+    DARWIN_ARM64_GUARD,
+    MSVC_X86_PROBE,
+    MSVC_X64_PROBE,
+    MSVC_X86_CFG_ELIDED,
 )
 
 # --------------------------------------------------------------------------
 # synthetic vectors
 # --------------------------------------------------------------------------
-FAIL = ("__stack_chk_fail",)
-
 SYNTHETIC_VECTORS = (
     Vector(
         "linux x86-64, void function",
@@ -668,7 +437,7 @@ SYNTHETIC_VECTORS = (
     ),
     Vector(
         "linux x86-64, value-returning function",
-        "same shape as the documentation example with the TLS canary: folded",
+        "the folded shape of the macOS arm64 vector with the TLS canary",
         _rows(
             (0, VD, "void* fsbase"),
             (0, VI, "int64_t rax = *(fsbase + 0x28)"),
@@ -942,332 +711,6 @@ SYNTHETIC_VECTORS = (
             (0, CALL, "my__stack_chk_fail()", ("my__stack_chk_fail",)),
             (0, CALL, "probe(__chkstk)", ("probe", "__chkstk")),
             (0, RET, "return x"),
-        ),
-        frozenset(),
-        {},
-    ),
-)
-
-# --------------------------------------------------------------------------
-# captured from Binary Ninja 6.0 for purpose-built binaries
-# --------------------------------------------------------------------------
-GUARD = ("__stack_chk_guard",)
-DEREF, UNDEF, BP = "HLIL_DEREF", "HLIL_UNDEF", "HLIL_BP"
-
-CAPTURED_VECTORS = (
-    Vector(
-        "gcc x86-64 -O2 value_ret",
-        "lin64_O2 0x401230 (gcc 15 -O2 -fstack-protector-strong): load, stand-alone re-read, comparison, failure",
-        _rows(
-            (0, VD, "void* fsbase"),
-            (0, VI, "int64_t rsi = *(fsbase + 0x28)"),
-            (0, VD, "char var_58"),
-            (0, VD, "char var_55"),
-            (0, VI, "uint64_t result = zx.q(__stpcpy_chk(&var_58, arg1, 0x40) - &var_58 + sx.d(var_55))", ("__stpcpy_chk",)),
-            (0, DEREF, "*(fsbase + 0x28)"),
-            (0, IF, "if (rsi == *(fsbase + 0x28))"),
-            (1, RET, "return result"),
-            (0, CALL, "__stack_chk_fail()", FAIL),
-            (0, NORET, "noreturn"),
-        ),
-        frozenset({0, 1, 5, 6, 8, 9}),
-        {"GCC_STACK_PROTECTOR": frozenset({0, 1, 5, 6, 8, 9})},
-        unwrapped=frozenset({6}),
-    ),
-    Vector(
-        "gcc x86-64 -O2 void_fn",
-        "lin64_O2 0x401280: BN gives the void function the canary difference as return value, so the load stays",
-        _rows(
-            (0, VD, "void* fsbase"),
-            (0, VI, "int64_t rsi = *(fsbase + 0x28)"),
-            (0, VD, "char str[0x48]"),
-            (0, CALL, "__strcpy_chk(&str, arg1, 0x40)", ("__strcpy_chk",)),
-            (0, CALL, "puts(&str)", ("puts",)),
-            (0, IF, "if (rsi == *(fsbase + 0x28))"),
-            (1, RET, "return rsi - *(fsbase + 0x28)"),
-            (0, CALL, "__stack_chk_fail()", FAIL),
-            (0, NORET, "noreturn"),
-        ),
-        frozenset({5, 7, 8}),
-        {"GCC_STACK_PROTECTOR": frozenset({5, 7, 8})},
-        unwrapped=frozenset({5}),
-    ),
-    Vector(
-        "gcc x86-64 -O2 loop_fn",
-        "lin64_O2 0x4012d0: if/else and do/while before the canary check",
-        _rows(
-            (0, VD, "void* fsbase"),
-            (0, VI, "int64_t rax = *(fsbase + 0x28)"),
-            (0, VD, "int32_t rbp"),
-            (0, IF, "if (arg1 s<= 0)"),
-            (1, AS, "rbp = 0"),
-            (0, ELSE, "else"),
-            (1, VI, "int32_t rbx_1 = 0"),
-            (1, AS, "rbp = 0"),
-            (1, DO, "do"),
-            (2, VI, "uint64_t r9_1 = zx.q(rbx_1)"),
-            (2, AS, "rbx_1 += 1"),
-            (2, VD, "char s"),
-            (2, CALL, '__snprintf_chk(&s, 0x20, 2, 0x20, "%d%s", r9_1, arg2)', ("__snprintf_chk",)),
-            (2, VD, "char var_57"),
-            (2, AS, "rbp += sx.d(var_57)"),
-            (1, DO_END, "while (arg1 != rbx_1)"),
-            (0, DEREF, "*(fsbase + 0x28)"),
-            (0, IF, "if (rax == *(fsbase + 0x28))"),
-            (1, RET, "return zx.q(rbp)"),
-            (0, CALL, "__stack_chk_fail()", FAIL),
-            (0, NORET, "noreturn"),
-        ),
-        frozenset({0, 1, 16, 17, 19, 20}),
-        {"GCC_STACK_PROTECTOR": frozenset({0, 1, 16, 17, 19, 20})},
-        unwrapped=frozenset({17}),
-    ),
-    Vector(
-        "gcc x86-64 -O0 value_ret",
-        "lin64_O0 0x4011e9 (gcc 15 -O0): the same shape as -O2",
-        _rows(
-            (0, VD, "void* fsbase"),
-            (0, VI, "int64_t rax = *(fsbase + 0x28)"),
-            (0, VD, "char var_58"),
-            (0, CALL, "strcpy(&var_58, arg1)", ("strcpy",)),
-            (0, VD, "char var_55"),
-            (0, VI, "uint64_t result = zx.q(sx.d(var_55) + strlen(&var_58))", ("strlen",)),
-            (0, DEREF, "*(fsbase + 0x28)"),
-            (0, IF, "if (rax == *(fsbase + 0x28))"),
-            (1, RET, "return result"),
-            (0, CALL, "__stack_chk_fail()", FAIL),
-            (0, NORET, "noreturn"),
-        ),
-        frozenset({0, 1, 6, 7, 9, 10}),
-        {"GCC_STACK_PROTECTOR": frozenset({0, 1, 6, 7, 9, 10})},
-        unwrapped=frozenset({7}),
-    ),
-    Vector(
-        "gcc x86-64 -O0 big_frame",
-        "lin64_O0 0x40132a: alloca with an inline probe loop (not a probe call), then the canary check",
-        _rows(
-            (0, VD, "void var_28"),
-            (0, VI, "void* i = &var_28"),
-            (0, VD, "void* fsbase"),
-            (0, VI, "int64_t rax = *(fsbase + 0x28)"),
-            (0, VI, "int64_t rax_5 = divu.dp.q(0:(sx.q(arg1) + 0x17), 0x10) * 0x10"),
-            (0, WHILE, "while (i != &var_28 - (rax_5 & 0xfffffffffffff000))"),
-            (1, AS, "i -= 0x1000"),
-            (1, AS, "*(i + 0xff8) = *(i + 0xff8)"),
-            (0, VI, "void* rsp = i - (zx.q(rax_5.d) & 0xfff)"),
-            (0, IF, "if ((zx.q(rax_5.d) & 0xfff) != 0)"),
-            (1, VI, "int64_t* rax_8 = (zx.q(rax_5.d) & 0xfff) - 8 + rsp"),
-            (1, AS, "*rax_8 = *rax_8"),
-            (0, VI, "uint64_t rax_12 = (rsp + 0xf) & 0xfffffffffffffff0"),
-            (0, CALL, "memset(rax_12, 1, sx.q(arg1))", ("memset",)),
-            (0, DEREF, "*(fsbase + 0x28)"),
-            (0, IF, "if (rax == *(fsbase + 0x28))"),
-            (1, RET, "return sx.q(*(rax_12 + sx.q((arg1 + (arg1 u>> 0x1f)) s>> 1)))"),
-            (0, CALL, "__stack_chk_fail()", FAIL),
-            (0, NORET, "noreturn"),
-        ),
-        frozenset({2, 3, 14, 15, 17, 18}),
-        {"GCC_STACK_PROTECTOR": frozenset({2, 3, 14, 15, 17, 18})},
-        unwrapped=frozenset({15}),
-    ),
-    Vector(
-        "gcc i386 -O2 value_ret",
-        "lin32_O2 0x11240 (gcc 15 -m32): gs:0x14 canary and __stack_chk_fail_local",
-        _rows(
-            (0, VD, "void* gsbase"),
-            (0, VI, "int32_t eax = *(gsbase + 0x14)"),
-            (0, VD, "void var_60"),
-            (0, VD, "void destlen"),
-            (0, VD, "char var_50"),
-            (0, VD, "char var_4d"),
-            (0, VI, "int32_t result = __stpcpy_chk(&var_50, arg1, 0x40, var_60, destlen) - &var_50 + sx.d(var_4d)", ("__stpcpy_chk",)),
-            (0, DEREF, "*(gsbase + 0x14)"),
-            (0, IF, "if (eax == *(gsbase + 0x14))"),
-            (1, RET, "return result"),
-            (0, CALL, "__stack_chk_fail_local()", ("__stack_chk_fail_local",)),
-            (0, NORET, "noreturn"),
-        ),
-        frozenset({0, 1, 7, 8, 10, 11}),
-        {"GCC_STACK_PROTECTOR": frozenset({0, 1, 7, 8, 10, 11})},
-        unwrapped=frozenset({8}),
-    ),
-    Vector(
-        "gcc aarch64 glibc value_ret",
-        "a64_O2 0x400a40 (aarch64-linux-gnu-gcc 15): global __stack_chk_guard",
-        _rows(
-            (0, VI, "int64_t x2 = *__stack_chk_guard", GUARD),
-            (0, VD, "char var_68"),
-            (0, VD, "char var_65"),
-            (0, VI, "uint64_t result = zx.q(zx.d(var_65) + __stpcpy_chk(&var_68, arg1, 0x40) - &var_68)", ("__stpcpy_chk",)),
-            (0, IF, "if (x2 == *__stack_chk_guard)", GUARD),
-            (1, RET, "return result"),
-            (0, CALL, "__stack_chk_fail()", FAIL),
-            (0, NORET, "noreturn"),
-        ),
-        frozenset({0, 4, 6, 7}),
-        {"GCC_STACK_PROTECTOR": frozenset({0, 4, 6, 7})},
-        unwrapped=frozenset({4}),
-    ),
-    Vector(
-        "gcc aarch64 glibc void_fn",
-        "a64_O2 0x400ac0: the return value BN infers is the guard address",
-        _rows(
-            (0, VI, "int64_t x2 = *__stack_chk_guard", GUARD),
-            (0, VD, "char var_58[0x40]"),
-            (0, CALL, "puts(__strcpy_chk(&var_58, arg1, 0x40))", ("puts", "__strcpy_chk")),
-            (0, IF, "if (x2 == *__stack_chk_guard)", GUARD),
-            (1, RET, "return __stack_chk_guard", GUARD),
-            (0, CALL, "__stack_chk_fail()", FAIL),
-            (0, NORET, "noreturn"),
-        ),
-        frozenset({0, 3, 5, 6}),
-        {"GCC_STACK_PROTECTOR": frozenset({0, 3, 5, 6})},
-        unwrapped=frozenset({3}),
-    ),
-    Vector(
-        "clang android aarch64 value_ret",
-        "android_a64.o 0x400000 (clang 21 --target=aarch64-linux-android29): canary at tpidr_el0+0x28",
-        _rows(
-            (0, VI, "uint64_t x19 = _ReadMSR(tpidr_el0)"),
-            (0, VI, "int64_t x8 = *(x19 + 0x28)"),
-            (0, VD, "void var_68"),
-            (0, CALL, "strcpy(&var_68, arg1)", ("strcpy",)),
-            (0, VI, "int32_t x0_2 = strlen(&var_68)", ("strlen",)),
-            (0, IF, "if (*(x19 + 0x28) == x8)"),
-            (1, VD, "char var_65"),
-            (1, RET, "return zx.q(zx.d(var_65) + x0_2)"),
-            (0, CALL, "__stack_chk_fail()", FAIL),
-            (0, NORET, "noreturn"),
-        ),
-        frozenset({0, 1, 5, 8, 9}),
-        {"GCC_STACK_PROTECTOR": frozenset({0, 1, 5, 8, 9})},
-        unwrapped=frozenset({5}),
-    ),
-    Vector(
-        "gcc ppc64 value_ret",
-        "ppc64_O2 .value_ret (powerpc64-linux-gnu-gcc 15): r13-0x7010 canary, versioned PLT stub, undefined",
-        _rows(
-            (0, VD, "int64_t r31"),
-            (0, VI, "int64_t var_8 = r31"),
-            (0, VD, "int64_t lr"),
-            (0, VI, "int64_t arg_10 = lr"),
-            (0, VD, "int32_t r13"),
-            (0, VI, "int64_t r9 = *(r13 - 0x7010)"),
-            (0, VD, "void arg_78"),
-            (0, VD, "int64_t entry_r6"),
-            (0, VD, "int64_t entry_r7"),
-            (0, VD, "int64_t entry_r8"),
-            (0, VI, "int32_t r31_1 = _00000038.plt_call.__stpcpy_chk@@GLIBC_2.3.4(&arg_78, arg1, 0x40, entry_r6, "
-                    "entry_r7, entry_r8, 0) - &arg_78", ("_00000038.plt_call.__stpcpy_chk@@GLIBC_2.3.4",)),
-            (0, IF, "if (r9 == *(r13 - 0x7010))"),
-            (1, RET, "return sx.q(zx.d(arg3) + r31_1)"),
-            (0, CALL, "_00000038.plt_call.__stack_chk_fail@@GLIBC_2.4()", ("_00000038.plt_call.__stack_chk_fail@@GLIBC_2.4",)),
-            (0, UNDEF, "undefined"),
-        ),
-        frozenset({4, 5, 11, 13, 14}),
-        {"GCC_STACK_PROTECTOR": frozenset({4, 5, 11, 13, 14})},
-        unwrapped=frozenset({11}),
-    ),
-    Vector(
-        "mingw x86-64 value_ret (no noreturn type)",
-        "mingw64.exe 0x140001480 (x86_64-w64-mingw32-gcc 13): BN does not know __stack_chk_fail never returns and "
-        "merges it into a tail call, so nothing can be hidden ('Apply Runtime Prototypes' fixes this)",
-        _rows(
-            (0, VI, "void* __stack_chk_guard_1 = __stack_chk_guard", GUARD),
-            (0, VD, "char _Destination"),
-            (0, VD, "char var_55"),
-            (0, VI, "uint64_t result = zx.q(sx.d(var_55) + strlen(strcpy(&_Destination, arg1)))", ("strlen", "strcpy")),
-            (0, IF, "if (__stack_chk_guard_1 != __stack_chk_guard)", GUARD),
-            (1, TAIL, "return void_fn(__stack_chk_fail()) __tailcall", ("void_fn", "__stack_chk_fail")),
-            (0, RET, "return result"),
-        ),
-        frozenset(),
-        {},
-    ),
-    Vector(
-        "mingw x86-64 big_frame",
-        "mingw64.exe 0x1400015c0: ___chkstk_ms probe and a failure that ends in a tail call",
-        _rows(
-            (0, VI, "void* __stack_chk_guard_1 = __stack_chk_guard", GUARD),
-            (0, VI, "int64_t _Size = sx.q(arg1)"),
-            (0, VI, "int32_t rbx = _Size.d"),
-            (0, VI, "int64_t rax_1 = (_Size + 0xf) & 0xfffffffffffffff0"),
-            (0, CALL, "___chkstk_ms(rax_1)", ("___chkstk_ms",)),
-            (0, VD, "void var_48"),
-            (0, VI, "void* rax_2 = memset(&var_48 - rax_1 + 0x20, 1, _Size)", ("memset",)),
-            (0, IF, "if (__stack_chk_guard_1 == __stack_chk_guard)", GUARD),
-            (1, RET, "return zx.q(sx.d(*(rax_2 + sx.q(((rbx u>> 0x1f) + rbx) s>> 1))))"),
-            (0, CALL, "__stack_chk_fail(rax_2, __stack_chk_guard_1 - __stack_chk_guard)", ("__stack_chk_fail", "__stack_chk_guard")),
-            (0, TAIL, "return __stack_chk_fail() __tailcall", ("__stack_chk_fail",)),
-        ),
-        frozenset({0, 4, 7, 9, 10}),
-        {"GCC_STACK_PROTECTOR": frozenset({0, 7, 9, 10}), "CHKSTK": frozenset({4})},
-        unwrapped=frozenset({7}),
-    ),
-    Vector(
-        "gcc x86-64 static stripped",
-        "lin64_static_stripped sub_4018f0: __stack_chk_fail has no name; it is inferred from its place",
-        _rows(
-            (0, VD, "void* fsbase"),
-            (0, VI, "int64_t rsi = *(fsbase + 0x28)"),
-            (0, VD, "void var_58"),
-            (0, VD, "char var_55"),
-            (0, VI, "uint64_t result = zx.q(sub_41b760(&var_58, arg1, 0x40) - &var_58 + sx.d(var_55))", ("sub_41b760",)),
-            (0, DEREF, "*(fsbase + 0x28)"),
-            (0, IF, "if (rsi == *(fsbase + 0x28))"),
-            (1, RET, "return result"),
-            (0, CALL, "sub_41b740()", ("sub_41b740",)),
-            (0, NORET, "noreturn"),
-        ),
-        frozenset({0, 1, 5, 6, 8, 9}),
-        {"GCC_STACK_PROTECTOR": frozenset({0, 1, 5, 6, 8, 9})},
-        unwrapped=frozenset({6}),
-    ),
-    Vector(
-        "clang msvc x64 value_ret",
-        "msvc_x86_64.obj value_ret (clang 21 --target=x86_64-pc-windows-msvc): inline comparison, the check call "
-        "on the failure side followed by a breakpoint",
-        _rows(
-            (0, VD, "void var_78"),
-            (0, VI, "int64_t rax_1 = *__security_cookie ^ &var_78", COOKIE),
-            (0, VD, "void var_58"),
-            (0, CALL, "strcpy(&var_58, arg1)", ("strcpy",)),
-            (0, VI, "int32_t rax_2 = strlen(&var_58)", ("strlen",)),
-            (0, VI, "int64_t rdx_2 = rax_1 ^ &var_78"),
-            (0, VI, "int64_t r8 = *__security_cookie", COOKIE),
-            (0, IF, "if (r8 == rdx_2)"),
-            (1, VD, "char var_55"),
-            (1, RET, "return zx.q(sx.d(var_55) + rax_2)"),
-            (0, CALL, "__security_check_cookie(rax_1 ^ &var_78, rdx_2, r8)", CHECK),
-            (0, BP, "breakpoint"),
-        ),
-        frozenset({0, 1, 5, 6, 7, 10, 11}),
-        {"MSVC_GS": frozenset({0, 1, 5, 6, 7, 10, 11})},
-        unwrapped=frozenset({7}),
-    ),
-    Vector(
-        "clang msvc x86 value_ret",
-        "msvc_i686.obj _value_ret (clang 21 --target=i686-pc-windows-msvc): BN runs on into the next function, "
-        "so only the check call is hidden",
-        _rows(
-            (0, VD, "void var_48"),
-            (0, VI, "int32_t ecx_1 = *___security_cookie ^ &var_48", ("___security_cookie",)),
-            (0, CALL, "_strcpy(&var_48, arg1)", ("_strcpy",)),
-            (0, VI, "int32_t eax_1 = _strlen(&var_48)", ("_strlen",)),
-            (0, IF, "if (*___security_cookie == (ecx_1 ^ &var_48))", ("___security_cookie",)),
-            (1, VD, "char var_45"),
-            (1, RET, "return eax_1 + sx.d(var_45)"),
-            (0, CALL, "@__security_check_cookie@4()", ("@__security_check_cookie@4",)),
-            (0, TAIL, "return _void_fn(arg1) __tailcall", ("_void_fn",)),
-        ),
-        frozenset({7}),
-        {"MSVC_GS": frozenset({7})},
-    ),
-    Vector(
-        "clang msvc x64 cfg dispatch",
-        "msvc_cfg64.obj callit (clang 21 -Xclang -cfguard): the guarded indirect call is a dispatch call",
-        _rows(
-            (0, RET, "return zx.q((*__guard_dispatch_icall_fptr)(zx.q(arg2)) + 1)", ("__guard_dispatch_icall_fptr",)),
         ),
         frozenset(),
         {},
@@ -1881,4 +1324,4 @@ FEATURE_VECTORS = (
     ),
 )
 
-ALL_VECTORS = REAL_VECTORS + CAPTURED_VECTORS + SYNTHETIC_VECTORS + FEATURE_VECTORS
+ALL_VECTORS = FUNCTION_VECTORS + CAPTURED_VECTORS + SYNTHETIC_VECTORS + FEATURE_VECTORS

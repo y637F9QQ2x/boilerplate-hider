@@ -8,13 +8,15 @@ from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequ
 from .context import MAX_STATEMENTS, FunctionContext
 from .errors import ParseError
 from .models import MatchResult, Statement, _check_int, _check_keys, _check_str
-from .names import MAX_TARGET_CHARS, is_runtime_routine, tls_canaries_used
+from .names import MAX_TARGET_CHARS, is_runtime_routine, is_unconditional_routine, tls_canaries_used
 from .recognizers import Recognizer, builtin_recognizers
 
-__all__ = ["HiderEngine", "Analysis", "SKIP_RUNTIME", "SKIP_TOO_LARGE", "MAX_NOTES", "MAX_REASON"]
+__all__ = ["HiderEngine", "Analysis", "SKIP_RUNTIME", "SKIP_TOO_LARGE", "SKIP_TOO_COMPLEX", "MAX_NOTES", "MAX_REASON"]
 
 SKIP_RUNTIME = "runtime routine"
 SKIP_TOO_LARGE = "too many statements"
+# Used by callers that turn the core's LimitExceeded (work budget) into a skip.
+SKIP_TOO_COMPLEX = "too complex"
 MAX_FUNCTION_NAME = 4096
 MAX_NOTES = 64
 MAX_REASON = 256
@@ -92,7 +94,9 @@ class Analysis:
             raise ParseError("analysis 'reasons' must be an object")
         parsed_reasons: Dict[int, str] = {}
         for key, reason in reasons.items():
-            if not isinstance(key, str) or not key.isdigit() or len(key) > 19:
+            # ASCII digits only: str.isdigit() also accepts a superscript two (int() fails)
+            # and other scripts' digits
+            if not isinstance(key, str) or not (key.isascii() and key.isdigit()) or len(key) > 19:
                 raise ParseError("analysis reason key %r is not a statement index" % (key,))
             index = _check_int("reason index", int(key), 0, (1 << 63) - 1)
             parsed_reasons[index] = _check_str("reason", reason, MAX_REASON)
@@ -111,6 +115,18 @@ class Analysis:
 def _check_name(function_name: object) -> None:
     if not isinstance(function_name, str) or len(function_name) > MAX_FUNCTION_NAME:
         raise ParseError("function_name must be a string of at most %d characters" % MAX_FUNCTION_NAME)
+
+
+def _distrust_notes(ctx: FunctionContext) -> List[str]:
+    """One hint per distrusted callee this function refers to whose calls would otherwise be hidden by name."""
+    if not ctx.distrusted:
+        return []
+    referenced = {ref for statement in ctx.statements for ref in statement.refs if is_unconditional_routine(ref)}
+    return [
+        "%s is a routine of this binary that does not look like the runtime routine it is named after, "
+        "so calls to it are not hidden" % name
+        for name in sorted(ctx.distrusted & referenced)[:MAX_NOTES]
+    ]
 
 
 class HiderEngine:
@@ -218,21 +234,32 @@ class HiderEngine:
         return set(self.analyze_detailed(stmts, function_name).hidden)
 
     def analyze_detailed(
-        self, stmts: Sequence[Statement], function_name: str = "", *, platform: str = "", view_type: str = ""
+        self,
+        stmts: Sequence[Statement],
+        function_name: str = "",
+        *,
+        platform: str = "",
+        view_type: str = "",
+        distrusted: Iterable[str] = (),
     ) -> Analysis:
         """Like :meth:`analyze`, with per-pattern matches and the skip reason.
 
         ``platform`` (``linux-x86_64``, ``windows-x86_64`` ...) and
         ``view_type`` (``ELF``, ``PE`` ...) describe the target; on Windows
         and UEFI targets thread-local canary slots are not recognised (see
-        :func:`~.names.tls_canaries_used`).
+        :func:`~.names.tls_canaries_used`).  ``distrusted`` names callees
+        that are not the runtime routines they are named after (see
+        :class:`~.context.FunctionContext`).
         """
         _check_name(function_name)
         if isinstance(stmts, (list, tuple)) and len(stmts) > self.max_statements:
             return Analysis(len(stmts), frozenset(), (), self.enabled_names(), SKIP_TOO_LARGE)
-        return self.analyze_context(self.prepare(stmts, platform=platform, view_type=view_type), function_name)
+        context = self.prepare(stmts, platform=platform, view_type=view_type, distrusted=distrusted)
+        return self.analyze_context(context, function_name)
 
-    def prepare(self, stmts: Sequence[Statement], *, platform: str = "", view_type: str = "") -> FunctionContext:
+    def prepare(
+        self, stmts: Sequence[Statement], *, platform: str = "", view_type: str = "", distrusted: Iterable[str] = ()
+    ) -> FunctionContext:
         """The :class:`FunctionContext` for ``stmts``, reusable with :meth:`analyze_context`.
 
         Parsing the statements is most of the work, so a caller that analyses
@@ -241,13 +268,21 @@ class HiderEngine:
         for label, value in (("platform", platform), ("view_type", view_type)):
             if not isinstance(value, str) or len(value) > MAX_TARGET_CHARS:
                 raise ParseError("%s must be a string of at most %d characters" % (label, MAX_TARGET_CHARS))
-        return FunctionContext(stmts, max_statements=MAX_STATEMENTS, tls_canaries=tls_canaries_used(platform, view_type))
+        return FunctionContext(
+            stmts, max_statements=MAX_STATEMENTS, tls_canaries=tls_canaries_used(platform, view_type), distrusted=distrusted
+        )
 
     def analyze_context(self, ctx: FunctionContext, function_name: str = "") -> Analysis:
-        """Analyse a context from :meth:`prepare` (it may be shared between engines)."""
+        """Analyse a context from :meth:`prepare` (it may be shared between engines).
+
+        Raises :class:`~.errors.LimitExceeded` when the function is too
+        complex to analyse within the context's work budget (each call gets a
+        fresh budget).
+        """
         _check_name(function_name)
         if not isinstance(ctx, FunctionContext):
             raise ParseError("context must be a FunctionContext")
+        ctx.reset_work()
         patterns = self.enabled_names()
         if ctx.n > self.max_statements:
             return Analysis(ctx.n, frozenset(), (), patterns, SKIP_TOO_LARGE)
@@ -256,7 +291,7 @@ class HiderEngine:
         matches: List[MatchResult] = []
         reasons: Dict[int, str] = {}
         unwrap: Set[int] = set()
-        notes: List[str] = []
+        notes: List[str] = list(_distrust_notes(ctx))
         for recognizer in self._recognizers:
             if not self._enabled[recognizer.name]:
                 continue

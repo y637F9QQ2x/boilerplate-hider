@@ -107,6 +107,7 @@ from .syntax import (
     call_of,
     callee_name,
     iter_calls,
+    node_reads,
     side_effect_free,
     strip_value_casts,
 )
@@ -191,16 +192,22 @@ def _statement_call(shape: Shape, allow_result: bool, allow_tail: bool) -> Optio
     return None
 
 
-def _pure_call(shape: Shape, family: FrozenSet[str], allow_result: bool, allow_tail: bool = False) -> bool:
+def _pure_call(
+    shape: Shape, family: FrozenSet[str], allow_result: bool, allow_tail: bool = False, distrusted: FrozenSet[str] = frozenset()
+) -> bool:
     """Is the statement a call of a ``family`` routine with side-effect-free arguments?
 
     With ``allow_result`` the call may also be the value of ``x = call(...)``
     (the consistency rules then keep it visible if ``x`` is used); with
     ``allow_tail`` it may be a tail call that never returns
-    (``noreturn __report_gsfailure(x) __tailcall``).
+    (``noreturn __report_gsfailure(x) __tailcall``).  A callee named in
+    ``distrusted`` (see :class:`~.context.FunctionContext`) never counts.
     """
     call = _statement_call(shape, allow_result, allow_tail)
-    if call is None or canonical(callee_name(call), family) is None:
+    if call is None:
+        return False
+    callee = callee_name(call)
+    if canonical(callee, family) is None or callee in distrusted:
         return False
     return all(side_effect_free(argument) for argument in call.args)
 
@@ -263,10 +270,15 @@ def _accepted_ifs(ctx: FunctionContext, members: Set[int], accepts: Callable[[in
     Returns the headers together with their nested statements.
     """
     found: Set[int] = set()
+    reach_end = -1  # one past the nested range of the last accepted if
     for position in sorted(ctx.enclosing_ifs(members)):
+        if position < reach_end:
+            continue  # nested in an accepted if: already included with its whole range
         if accepts(position):
+            end = ctx.end(position)
             found.add(position)
-            found.update(ctx.nested(position))
+            found.update(range(position + 1, end))
+            reach_end = end
     return found
 
 
@@ -474,11 +486,14 @@ class MsvcGsRecognizer(Recognizer):
         failures: Set[int] = set()
         guarded: Set[int] = set()
         notes: List[str] = []
+        # cookie copies at each if, limited to the names its condition reads
+        # (the only ones accepts() can look up)
         snapshots: Dict[int, FrozenSet[str]] = {}
         for position in range(ctx.n):
             shape = ctx.shape(position)
             if shape.form == IF:
-                snapshots[position] = frozenset(tainted)
+                names = node_reads(shape.expr)
+                snapshots[position] = frozenset(name for name in names if name in tainted)
             dest = _plain_definition(ctx, position, shape, COOKIE_SYMBOLS)
             if dest is not None and shape.op in ("=", "^="):
                 categories = classify(shape.expr, leaf, self._XOR_OPS)
@@ -489,7 +504,7 @@ class MsvcGsRecognizer(Recognizer):
                     tainted.add(dest)
                     continue
             tainted.difference_update(shape.writes)  # redefined by other code: no longer a cookie value
-            if _pure_call(shape, GS_CHECK_SYMBOLS | GS_EPILOG_SYMBOLS, allow_result=True):
+            if _pure_call(shape, GS_CHECK_SYMBOLS | GS_EPILOG_SYMBOLS, allow_result=True, distrusted=ctx.distrusted):
                 checks.add(position)
             elif _pure_call(shape, GS_FAILURE_SYMBOLS, allow_result=False):
                 failures.add(position)
@@ -691,11 +706,18 @@ class GccStackProtectorRecognizer(Recognizer):
             return None
 
         loads: Set[int] = set()
+        # canary state at each if, limited to the names its condition reads
+        # (the only ones leaf() and base_key() can look up)
         snapshots: Dict[int, Tuple[FrozenSet[str], FrozenSet[str], Tuple[Tuple[str, str], ...]]] = {}
         for position in range(ctx.n):
             shape = ctx.shape(position)
             if shape.form == IF:
-                snapshots[position] = (frozenset(tainted), frozenset(maybe_address), tuple(sorted(bases.items())))
+                names = node_reads(shape.expr)
+                snapshots[position] = (
+                    frozenset(name for name in names if name in tainted),
+                    frozenset(name for name in names if name in maybe_address),
+                    tuple((name, bases[name]) for name in sorted(names) if name in bases),
+                )
             dest = _plain_definition(ctx, position, shape, STACK_GUARD_SYMBOLS)
             if dest is not None and shape.op == "=":
                 if allow_tls and self._thread_pointer(shape):
@@ -757,9 +779,13 @@ class GccStackProtectorRecognizer(Recognizer):
         # a failure tail call (``return __stack_chk_fail() __tailcall``) is
         # control flow: it is hidden only together with the check guarding it
         covered = set(folded)
-        for position in path:
-            if ctx.shape(position).form == IF:
-                covered.update(ctx.nested(position))
+        reach_end = -1  # one past the nested range of the last if added
+        for position in sorted(path):
+            if position < reach_end or ctx.shape(position).form != IF:
+                continue  # an if nested in one already added adds nothing
+            end = ctx.end(position)
+            covered.update(range(position + 1, end))
+            reach_end = end
         path -= {
             position for position in path
             if ctx.shape(position).form == RETURN and position not in covered
@@ -805,7 +831,7 @@ class CfgRecognizer(Recognizer):
         dispatch: Set[int] = set()
         for position in range(ctx.n):
             shape = ctx.shape(position)
-            if _pure_call(shape, CFG_CHECK_SYMBOLS, allow_result=True):
+            if _pure_call(shape, CFG_CHECK_SYMBOLS, allow_result=True, distrusted=ctx.distrusted):
                 checks.add(position)
                 continue
             for node in (shape.expr, shape.target) + shape.values:
@@ -831,7 +857,7 @@ class ChkstkRecognizer(Recognizer):
         probes = {
             position
             for position in range(ctx.n)
-            if _pure_call(ctx.shape(position), PROBE_SYMBOLS, allow_result=True)
+            if _pure_call(ctx.shape(position), PROBE_SYMBOLS, allow_result=True, distrusted=ctx.distrusted)
         }
         guards = ctx.enclosing_ifs(probes)
         declarations = ctx.related_declarations(guards) - guards - probes if guards else set()
@@ -855,7 +881,7 @@ class MsvcEhPrologRecognizer(Recognizer):
         helpers = {
             position
             for position in range(ctx.n)
-            if _pure_call(ctx.shape(position), GS_PROLOG_SYMBOLS, allow_result=True)
+            if _pure_call(ctx.shape(position), GS_PROLOG_SYMBOLS, allow_result=True, distrusted=ctx.distrusted)
         }
         return [("prolog helper", helpers, True)]
 
@@ -874,7 +900,7 @@ class MsvcRtcRecognizer(Recognizer):
         checks = {
             position
             for position in range(ctx.n)
-            if _pure_call(ctx.shape(position), RTC_CHECK_SYMBOLS, allow_result=True)
+            if _pure_call(ctx.shape(position), RTC_CHECK_SYMBOLS, allow_result=True, distrusted=ctx.distrusted)
         }
         return [("stack check", checks, True)]
 

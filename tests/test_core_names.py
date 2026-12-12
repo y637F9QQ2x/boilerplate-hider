@@ -88,7 +88,7 @@ def test_runtime_routines():
                  "__security_init_cookie", "__report_gsfailure", "__stack_chk_fail", "_guard_check_icall",
                  "_guard_dispatch_icall_nop", "__chkstk", "___chkstk_ms", "@__security_check_cookie@4"):
         assert is_runtime_routine(name), name
-    for name in ("main", "UdfQuickGrowSession", "GSHandlerCheck", "sub_140054cc0", "", None):
+    for name in ("main", "send_packet", "GSHandlerCheck", "sub_140002cc0", "", None):
         assert not is_runtime_routine(name), name
 
 

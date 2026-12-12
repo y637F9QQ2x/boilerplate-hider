@@ -87,7 +87,7 @@ def test_statement_validation(kwargs):
 
 
 def test_statement_round_trip():
-    original = Statement(7, "int64_t rax_1 = __security_cookie ^ &var_88", "HLIL_VAR_INIT", ["__security_cookie"], 2, 0x14003E57F)
+    original = Statement(7, "int64_t rax_1 = __security_cookie ^ &var_88", "HLIL_VAR_INIT", ["__security_cookie"], 2, 0x14000257F)
     data = original.to_dict()
     assert data == {
         "index": 7,
@@ -95,7 +95,7 @@ def test_statement_round_trip():
         "kind": "var_init",
         "refs": ["__security_cookie"],
         "depth": 2,
-        "address": 0x14003E57F,
+        "address": 0x14000257F,
     }
     assert Statement.from_dict(data) == original
     assert Statement.from_dict({"index": 1, "text": "x"}) == Statement(1, "x")

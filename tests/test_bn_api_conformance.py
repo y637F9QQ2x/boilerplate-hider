@@ -186,6 +186,14 @@ USED_API = [
     # settings with a choice of values
     ("settings.py", "Settings", "get_string", ["key", "resource"]),
     ("settings.py", "Settings", "set_string", ["key", "value", "resource", "scope"]),
+    # carrying the values of the 1.0.0 keys over
+    ("settings.py", "Settings", "get_bool_with_scope", ["key", "resource", "scope"]),
+    ("settings.py", "Settings", "get_integer_with_scope", ["key", "resource", "scope"]),
+    ("settings.py", "Settings", "get_string_with_scope", ["key", "resource", "scope"]),
+    # calls of a large function of the binary that carries a runtime routine's name stay visible
+    ("architecture.py", "InstructionTextToken", "value", None),
+    ("highlevelil.py", "HighLevelILFunction", "source_function", None),
+    ("function.py", "Function", "total_bytes", None),
     # graph view: rebuilding the node list without the blocks that only held boilerplate
     ("flowgraph.py", "FlowGraph", "nodes", None),
     ("flowgraph.py", "FlowGraph", "append", ["node"]),
@@ -258,6 +266,7 @@ INSTANCE_ATTRIBUTES = {
     ("FlowGraphNode", "lines"), ("FlowGraphNode", "basic_block"), ("FlowGraphNode", "highlight"),
     ("Function", "platform"), ("BinaryView", "view_type"), ("BinaryView", "arch"), ("PointerType", "target"),
     ("FunctionType", "return_value"), ("FunctionBuilder", "return_value"), ("FunctionBuilder", "can_return"),
+    ("HighLevelILFunction", "source_function"), ("Function", "total_bytes"),
 }
 
 

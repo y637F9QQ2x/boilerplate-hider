@@ -19,7 +19,13 @@ from .core.recognizers import all_recognizers
 from .core.report import render_function_markdown, render_scan_markdown, scan_to_json
 
 MENU = "Boilerplate Hider"
-SETTINGS_GROUP = "boilerplateHider"
+SETTINGS_GROUP = "boilerplate_hider"
+# Release 1.0.0 registered the same settings under this group.  Every key
+# names its 1.0.0 key as an alias: Binary Ninja then applies a value saved
+# under the old key to the new one and saves it under the new name.  For an
+# old key that is still registered on its own, _migrate_legacy_settings()
+# and _setting() read it directly.
+LEGACY_SETTINGS_GROUP = "boilerplateHider"
 KEY_MAX_STATEMENTS = SETTINGS_GROUP + ".maxStatements"
 KEY_MARKERS = SETTINGS_GROUP + ".markers"
 MIN_STATEMENTS = 100
@@ -85,7 +91,12 @@ PATTERN_SETTINGS: Tuple[Tuple[str, str, str, str, bool], ...] = (
     ),
 )
 
-SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = tuple(
+def legacy_key(key: str) -> str:
+    """The 1.0.0 name of a setting key (``boilerplate_hider.cfg`` -> ``boilerplateHider.cfg``)."""
+    return LEGACY_SETTINGS_GROUP + key[len(SETTINGS_GROUP):] if key.startswith(SETTINGS_GROUP + ".") else key
+
+
+_SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = tuple(
     (key, {"title": title, "type": "boolean", "default": default, "description": description})
     for _pattern, key, title, description, default in PATTERN_SETTINGS
 ) + (
@@ -120,6 +131,10 @@ SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = tuple(
         },
     ),
 )
+# "aliases" is Binary Ninja's documented way to keep the values of a renamed key.
+SETTINGS: Tuple[Tuple[str, Dict[str, Any]], ...] = tuple(
+    (key, dict(properties, aliases=[legacy_key(key)])) for key, properties in _SETTINGS
+)
 
 CMD_REPORT = MENU + "\\Report Current Function"
 CMD_LISTING = MENU + "\\Show Cleaned HLIL"
@@ -141,21 +156,116 @@ log = bn_adapter.log
 # --------------------------------------------------------------------------
 # settings
 # --------------------------------------------------------------------------
+_MISSING = object()
+_GETTERS = {"boolean": "get_bool", "number": "get_integer", "string": "get_string"}
+_SETTERS = {"boolean": "set_bool", "number": "set_integer", "string": "set_string"}
+
+
+def _read(settings: Any, getter: str, key: str, view: Any) -> Any:
+    method = getattr(settings, getter)
+    if view is not None:
+        try:
+            return method(key, view)
+        except TypeError:
+            pass
+    return method(key)
+
+
+def _scoped(settings: Any, getter: str, key: str, view: Any, scope: Any) -> Tuple[Any, Any]:
+    """``(value, scope it came from)``, or ``(None, None)`` when this Binary Ninja cannot tell."""
+    method = getattr(settings, getter + "_with_scope", None)
+    if not callable(method):
+        return None, None
+    try:
+        return method(key, view, scope)
+    except Exception:
+        return None, None
+
+
+def _legacy_value(settings: Any, getter: str, key: str, view: Any) -> Any:
+    """A value saved under the 1.0.0 key where the current key has none, else ``_MISSING``.
+
+    Binary Ninja normally resolves the old key through the alias; this covers a
+    session in which the old key is still registered as a key of its own.
+    """
+    legacy = legacy_key(key)
+    scopes = getattr(bn, "SettingsScope", None)
+    if legacy == key or scopes is None or not settings.contains(legacy):
+        return _MISSING
+    _value, current = _scoped(settings, getter, key, view, scopes.SettingsAutoScope)
+    if current is None or current != scopes.SettingsDefaultScope:
+        return _MISSING  # the current key has a value of its own (or the scope is unknown)
+    value, found = _scoped(settings, getter, legacy, view, scopes.SettingsAutoScope)
+    if found is None or found == scopes.SettingsDefaultScope:
+        return _MISSING
+    return value
+
+
 def _setting(getter: str, key: str, view: Any, default: Any) -> Any:
     """Read a setting (resource scope first when ``view`` is given), or ``default``."""
     try:
         settings = bn.Settings()
         if not settings.contains(key):
             return default
-        method = getattr(settings, getter)
-        if view is not None:
-            try:
-                return method(key, view)
-            except TypeError:
-                pass
-        return method(key)
+        legacy = _legacy_value(settings, getter, key, view)
+        if legacy is not _MISSING:
+            return legacy
+        return _read(settings, getter, key, view)
     except Exception:
         return default
+
+
+def _valid_value(properties: Dict[str, Any], value: Any) -> Any:
+    """``value`` if it fits the setting's schema (numbers are clamped), else ``_MISSING``."""
+    kind = properties.get("type")
+    if kind == "boolean":
+        return value if isinstance(value, bool) else _MISSING
+    if kind == "number":
+        if isinstance(value, bool) or not isinstance(value, int):
+            return _MISSING
+        return max(int(properties.get("minValue", value)), min(int(properties.get("maxValue", value)), value))
+    if kind == "string":
+        if not isinstance(value, str):
+            return _MISSING
+        allowed = properties.get("enum")
+        return value if not allowed or value in allowed else _MISSING
+    return _MISSING
+
+
+def _migrate_legacy_settings(settings: Any) -> int:
+    """Copy the values a user saved under the 1.0.0 keys to the current keys (user scope).
+
+    It acts only where this Binary Ninja still knows an old key as a key of its
+    own; otherwise the alias already carries the value over.  A value saved
+    under a current key is never overwritten, so running it again changes
+    nothing.  Returns the number of values copied.
+    """
+    scopes = getattr(bn, "SettingsScope", None)
+    if scopes is None:
+        return 0
+    user = scopes.SettingsUserScope
+    copied = 0
+    for key, properties in SETTINGS:
+        legacy = legacy_key(key)
+        getter = _GETTERS.get(properties.get("type", ""))
+        setter = _SETTERS.get(properties.get("type", ""))
+        if getter is None or setter is None:
+            continue
+        try:
+            if not settings.contains(legacy):
+                continue
+            value, found = _scoped(settings, getter, legacy, None, user)
+            if found is None or found != user:
+                continue  # nothing saved under the old key
+            _current, current = _scoped(settings, getter, key, None, user)
+            if current is None or current == user:
+                continue  # already saved under the new key (or unknown): keep it
+            value = _valid_value(properties, value)
+            if value is not _MISSING and getattr(settings, setter)(key, value, None, user):
+                copied += 1
+        except Exception as exc:
+            log("warn", "%s: could not carry the setting %s over to %s: %s: %s" % (MENU, legacy, key, type(exc).__name__, exc))
+    return copied
 
 
 def _clamp(value: Any, low: int, high: int, default: int) -> int:
@@ -183,7 +293,7 @@ def max_statements(view: Any = None) -> int:
 
 
 def marker_mode(view: Any = None) -> str:
-    """The ``boilerplateHider.markers`` setting (an unknown value gives the default)."""
+    """The ``boilerplate_hider.markers`` setting (an unknown value gives the default)."""
     value = _setting("get_string", KEY_MARKERS, view, bn_adapter.MARKERS_PER_FUNCTION)
     return value if value in bn_adapter.MARKER_MODES else bn_adapter.MARKERS_PER_FUNCTION
 
@@ -476,6 +586,9 @@ def _register_settings() -> None:
     settings.register_group(SETTINGS_GROUP, MENU)
     for key, properties in SETTINGS:
         settings.register_setting(key, json.dumps(properties))
+    copied = _migrate_legacy_settings(settings)
+    if copied:
+        log("info", "%s: carried %d setting(s) over from the %s.* keys of release 1.0.0" % (MENU, copied, LEGACY_SETTINGS_GROUP))
     reset_caches()
 
 

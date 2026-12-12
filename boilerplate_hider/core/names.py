@@ -47,6 +47,8 @@ __all__ = [
     "CFG_DISPATCH_SYMBOLS",
     "PROBE_SYMBOLS",
     "RTC_CHECK_SYMBOLS",
+    "UNCONDITIONAL_SYMBOLS",
+    "is_unconditional_routine",
     "RUNTIME_ROUTINES",
     "EXACT_RUNTIME_ROUTINES",
     "TLS_GUARD_OFFSETS",
@@ -147,6 +149,14 @@ PROBE_SYMBOLS: FrozenSet[str] = frozenset(
 
 # MSVC /RTC stack-frame checks (debug builds; an opt-in pattern).
 RTC_CHECK_SYMBOLS: FrozenSet[str] = frozenset({"rtc_checkesp", "rtc_checkstackvars", "rtc_checkstackvars2"})
+
+# Routines whose calls are hidden by name alone, without a canary or cookie
+# comparison around them.  A host that can see a called routine's body may
+# report names that do not look like the runtime routine (see
+# FunctionContext.distrusted); calls to those then stay visible.
+UNCONDITIONAL_SYMBOLS: FrozenSet[str] = (
+    GS_CHECK_SYMBOLS | GS_EPILOG_SYMBOLS | GS_PROLOG_SYMBOLS | CFG_CHECK_SYMBOLS | PROBE_SYMBOLS | RTC_CHECK_SYMBOLS
+)
 
 # Functions that *implement* the mechanisms above.  Their bodies are left
 # untouched so the implementation stays readable.
@@ -274,6 +284,11 @@ def canonical(name: object, family: FrozenSet[str]) -> Optional[str]:
         if lowered in family:
             return lowered
     return None
+
+
+def is_unconditional_routine(name: object) -> bool:
+    """True when ``name`` decorates a routine of :data:`UNCONDITIONAL_SYMBOLS`."""
+    return canonical(name, UNCONDITIONAL_SYMBOLS) is not None
 
 
 def is_runtime_routine(name: object) -> bool:

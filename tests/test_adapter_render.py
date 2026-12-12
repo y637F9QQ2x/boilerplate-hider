@@ -214,11 +214,11 @@ def test_listing_moves_the_kept_branch_up():
 # graph view
 # --------------------------------------------------------------------------
 def test_graph_blocks_of_another_il_function_are_left_alone():
-    view, function = make(vectors.UDF_QUICK_GROW_SESSION.rows)
+    view, function = make(vectors.GS_BASIC.rows)
     hlil = function.hlil_if_available
     check = statements_from_hlil(hlil).instructions[18]
     block, lines = graph_block(hlil, function, [check])
-    stale = from_rows(vectors.UDF_QUICK_GROW_SESSION.rows)
+    stale = from_rows(vectors.GS_BASIC.rows)
     block.il_function = stale  # a block of an older HLIL generation
     assert filter_block_lines(block, lines, provider(), AnalysisCache()) is lines
     block.il_function = None  # no IL function on the block: the lines decide
@@ -239,12 +239,12 @@ def test_graph_blocks_of_another_il_function_are_left_alone():
 
 
 def test_graph_blocks_with_markers():
-    view, function = make(vectors.UDF_QUICK_GROW_SESSION.rows)
+    view, function = make(vectors.GS_BASIC.rows)
     hlil = function.hlil_if_available
     collected = statements_from_hlil(hlil)
     block, lines = graph_block(hlil, function, [collected.instructions[i] for i in (0, 1, 2, 3)])
     shown = text_of(filter_block_lines(block, lines, provider(markers=True), AnalysisCache()))
-    assert shown == ["/* 2 boilerplate statements hidden (MSVC_GS) */", "char rdx", "char var_15 = rdx"]
+    assert shown == ["/* 2 boilerplate statements hidden (MSVC_GS) */", "int32_t count = arg2", "char buffer[0x40]"]
     check, check_lines = graph_block(hlil, function, [collected.instructions[18]])
     assert text_of(filter_block_lines(check, check_lines, provider(markers=True), AnalysisCache())) == [
         "/* 1 boilerplate statement hidden (MSVC_GS) */"
@@ -328,7 +328,7 @@ def test_cache_is_bounded_by_statements():
 
 
 def test_render_plan_without_hlil_and_with_legacy_providers():
-    view, function = make(vectors.UDF_QUICK_GROW_SESSION.rows)
+    view, function = make(vectors.GS_BASIC.rows)
     hlil, plan, options = render_plan(function, lambda v: (HiderEngine(), 20000), AnalysisCache())
     assert hlil is function.hlil_if_available and options == RenderOptions() and len(plan.hidden) == 3
     function.set_hlil(hlil, available=False)
@@ -341,11 +341,11 @@ def test_skipped_functions_get_a_note_with_markers():
     lines = linear_lines(function.hlil_if_available, function)
     small = lambda v: (HiderEngine(), 10, RenderOptions(markers=True))  # noqa: E731
     shown = rendered(filter_body_lines(function, lines, small, AnalysisCache()))
-    assert shown[0] == "/* Boilerplate Hider: not applied (more than 10 statements; see the setting boilerplateHider.maxStatements) */"
+    assert shown[0] == "/* Boilerplate Hider: not applied (more than 10 statements; see the setting boilerplate_hider.maxStatements) */"
     assert shown[1:] == rendered(lines)
     quiet = lambda v: (HiderEngine(), 10, RenderOptions(markers=False))  # noqa: E731
     assert filter_body_lines(function, lines, quiet, AnalysisCache()) is lines
-    view, runtime = make(vectors.GS_HANDLER_CHECK_COMMON.rows, "__GSHandlerCheckCommon")
+    view, runtime = make(vectors.GS_RUNTIME_ROUTINE.rows, "__GSHandlerCheckCommon")
     lines = linear_lines(runtime.hlil_if_available, runtime)
     shown = rendered(filter_body_lines(runtime, lines, provider(markers=True), AnalysisCache()))
     assert shown[0] == "/* Boilerplate Hider: not applied (this is a compiler runtime routine) */"
@@ -401,3 +401,109 @@ def test_prototype_helpers_are_defensive():
     assert bn_adapter.runtime_prototype_changes(Holder()) == [], "unknown type and flag: nothing to change"
     change = bn_adapter.PrototypeChange(None, "f", None, True, False)
     assert change.describe() == "f: return type void"
+
+
+def test_too_complex_functions_get_a_skip_note():
+    from boilerplate_hider.core.engine import SKIP_TOO_COMPLEX
+
+    assert bn_adapter.skip_marker_text(SKIP_TOO_COMPLEX) == "/* Boilerplate Hider: not applied (this function is too complex to analyse) */"
+
+
+# --------------------------------------------------------------------------
+# graph pruning: predecessor map
+# --------------------------------------------------------------------------
+def _reference_prune_graph(emptied, edges):
+    """The original quadratic implementation (it rescanned every edge list per node), kept as the reference."""
+    unconditional = bn_adapter._unconditional_branch()
+    removed = set()
+    changed = True
+    while changed:
+        changed = False
+        for node in range(1, len(emptied)):
+            if node in removed or not emptied[node]:
+                continue
+            sources = [source for source in edges if source not in removed and any(edge[0] == node for edge in edges[source])]
+            if not sources or node in sources:
+                continue
+            outgoing = edges.get(node, [])
+            if not outgoing:
+                if any(all(edge[0] == node for edge in edges[source]) for source in sources):
+                    continue
+                for source in sources:
+                    edges[source] = [edge for edge in edges[source] if edge[0] != node]
+            elif len(outgoing) == 1:
+                target = outgoing[0][0]
+                for source in sources:
+                    redirected = []
+                    for edge in edges[source]:
+                        edge = (target, edge[1], edge[2]) if edge[0] == node else edge
+                        if all(other[0] != edge[0] for other in redirected):
+                            redirected.append(edge)
+                    edges[source] = redirected
+            else:
+                continue
+            removed.add(node)
+            edges.pop(node, None)
+            for source in sources:
+                if len(edges[source]) == 1 and edges[source][0][1] != unconditional:
+                    target, _kind, style = edges[source][0]
+                    edges[source] = [(target, unconditional, style)]
+            changed = True
+    return removed
+
+
+def _random_graph(rng, size):
+    kinds = (bn.BranchType.TrueBranch, bn.BranchType.FalseBranch, bn.BranchType.UnconditionalBranch)
+    emptied = [rng.random() < 0.5 for _ in range(size)]
+    edges = {}
+    for node in range(size):
+        targets = []
+        for _ in range(rng.choice((0, 0, 1, 1, 1, 2, 2, 3))):
+            target = rng.randrange(size)
+            if all(edge[0] != target for edge in targets) or rng.random() < 0.2:
+                targets.append((target, rng.choice(kinds), None))
+        edges[node] = targets
+    return emptied, edges
+
+
+def test_prune_graph_matches_the_reference_implementation():
+    import copy
+    import random
+
+    rng = random.Random(4242)
+    pruned = 0
+    for _ in range(1000):
+        emptied, edges = _random_graph(rng, rng.randrange(1, 12))
+        expected_edges = copy.deepcopy(edges)
+        expected = _reference_prune_graph(emptied, expected_edges)
+        assert bn_adapter._prune_graph(emptied, edges) == expected
+        assert edges == expected_edges
+        pruned += bool(expected)
+    assert pruned > 100, "the generator produces graphs with removable nodes"
+
+
+def test_prune_graph_scales_with_the_graph():
+    """Many emptied failure blocks: the predecessors come from a map, not a scan of every edge list."""
+    import time
+
+    kinds = bn.BranchType
+    emptied = [False]
+    edges = {0: []}
+    previous = 0
+    for _ in range(1333):  # real block -> emptied pass-through -> real block, plus an emptied leaf
+        real, passing, leaf = len(emptied), len(emptied) + 1, len(emptied) + 2
+        emptied += [False, True, True]
+        edges[previous].append((real, kinds.UnconditionalBranch, None))
+        edges[real] = [(passing, kinds.TrueBranch, None), (leaf, kinds.FalseBranch, None)]
+        edges[passing] = []
+        edges[leaf] = []
+        previous = passing
+    edges[previous].append((len(emptied), kinds.UnconditionalBranch, None))
+    emptied.append(False)
+    edges[len(emptied) - 1] = []
+    assert len(emptied) > 4000
+    started = time.monotonic()
+    removed = bn_adapter._prune_graph(emptied, edges)
+    assert time.monotonic() - started < 30
+    assert len(removed) == 2 * 1333, "every pass-through and every leaf goes"
+    assert all(len(targets) == 1 and targets[0][1] == kinds.UnconditionalBranch for node, targets in edges.items() if node not in removed and targets)

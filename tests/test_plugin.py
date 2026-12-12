@@ -22,7 +22,7 @@ def registered(monkeypatch):
     return plugin
 
 
-def make_view(*vector_specs, filename="C:/samples/udfs.sys"):
+def make_view(*vector_specs, filename="C:/samples/driver.sys"):
     view = bn.BinaryView(b"\x00" * 16, filename=filename)
     functions = []
     for number, (vector, name) in enumerate(vector_specs):
@@ -57,13 +57,13 @@ def test_engine_defaults_without_registered_settings():
 
 def test_engine_reads_global_and_view_settings(registered):
     settings = bn.Settings()
-    settings.set_bool("boilerplateHider.cfg", False)
-    settings.set_integer("boilerplateHider.maxStatements", 500)
+    settings.set_bool("boilerplate_hider.cfg", False)
+    settings.set_integer("boilerplate_hider.maxStatements", 500)
     engine, limit = plugin.engine_for_view(None)
     assert engine.enabled_names() == ("MSVC_GS", "GCC_STACK_PROTECTOR", "CHKSTK") and limit == 500
     view = bn.BinaryView(b"")
-    settings.set_bool("boilerplateHider.msvcGs", False, view, bn.SettingsScope.SettingsResourceScope)
-    settings.set_bool("boilerplateHider.cfg", True, view, bn.SettingsScope.SettingsResourceScope)
+    settings.set_bool("boilerplate_hider.msvcGs", False, view, bn.SettingsScope.SettingsResourceScope)
+    settings.set_bool("boilerplate_hider.cfg", True, view, bn.SettingsScope.SettingsResourceScope)
     engine, _limit = plugin.engine_for_view(view)
     assert engine.enabled_names() == ("GCC_STACK_PROTECTOR", "CFG", "CHKSTK")
     assert plugin.engine_for_view(None)[0].enabled_names() == ("MSVC_GS", "GCC_STACK_PROTECTOR", "CHKSTK")
@@ -72,7 +72,7 @@ def test_engine_reads_global_and_view_settings(registered):
 @pytest.mark.parametrize("value, expected", [(5, 100), (10_000_000, 200_000), ("x", 20000), (None, 20000), (1234, 1234)])
 def test_max_statements_is_clamped(registered, value, expected):
     # "x" and None make the settings getter raise; the plugin falls back to the default
-    bn.Settings._values["boilerplateHider.maxStatements"] = value
+    bn.Settings._values["boilerplate_hider.maxStatements"] = value
     assert plugin.max_statements(None) == expected
 
 
@@ -97,7 +97,7 @@ def test_settings_without_resource_parameter(registered, monkeypatch):
             return True
 
         def get_bool(self, key):
-            return key != "boilerplateHider.chkstk"
+            return key != "boilerplate_hider.chkstk"
 
         def get_integer(self, key):
             return 300
@@ -122,39 +122,39 @@ def test_non_boolean_setting_counts_as_enabled(registered, monkeypatch):
 
 
 def test_report_command(registered):
-    view, (function,) = make_view((vectors.UDF_QUICK_GROW_SESSION, "UdfQuickGrowSession"))
+    view, (function,) = make_view((vectors.GS_BASIC, "send_packet"))
     plugin._cmd_report(view, function)
     title, markdown, plaintext = view.reports[-1]
-    assert title == "Boilerplate Hider: udfs.sys / UdfQuickGrowSession"
+    assert title == "Boilerplate Hider: driver.sys / send_packet"
     assert markdown == plaintext and "cookie check" in markdown
     task = bn.BackgroundTaskThread.started[-1]
     assert task.finished and task.error is None and task.result.hidden_count == 3
 
 
 def test_report_command_respects_settings(registered):
-    bn.Settings().set_bool("boilerplateHider.msvcGs", False)
-    view, (function,) = make_view((vectors.UDF_QUICK_GROW_SESSION, "UdfQuickGrowSession"))
+    bn.Settings().set_bool("boilerplate_hider.msvcGs", False)
+    view, (function,) = make_view((vectors.GS_BASIC, "send_packet"))
     plugin._cmd_report(view, function)
     assert "No boilerplate recognised." in view.reports[-1][1]
 
 
 def test_listing_command(registered):
-    view, (function,) = make_view((vectors.RTL_RAISE_STATUS, "RtlRaiseStatus"))
+    view, (function,) = make_view((vectors.GS_NORETURN_WITH_PROBE, "raise_fatal"))
     plugin._cmd_listing(view, function)
     title, text = view.text_reports[-1]
-    assert title == "Boilerplate Hider: udfs.sys / RtlRaiseStatus (cleaned HLIL)"
+    assert title == "Boilerplate Hider: driver.sys / raise_fatal (cleaned HLIL)"
     assert "__chkstk" not in text and "var_38" not in text and "int32_t var_e8" in text
 
 
 def test_scan_command(registered):
     view, _functions = make_view(
-        (vectors.UDF_QUICK_GROW_SESSION, "UdfQuickGrowSession"),
-        (vectors.BSEARCH, "bsearch"),
-        (vectors.GS_HANDLER_CHECK_COMMON, "__GSHandlerCheckCommon"),
+        (vectors.GS_BASIC, "send_packet"),
+        (vectors.CFG_CHECKED_CALLBACK, "find_entry"),
+        (vectors.GS_RUNTIME_ROUTINE, "__GSHandlerCheckCommon"),
     )
     plugin._cmd_scan(view)
     title, markdown, _plain = view.reports[-1]
-    assert title == "Boilerplate Hider: udfs.sys"
+    assert title == "Boilerplate Hider: driver.sys"
     assert "Functions scanned: 3 (analysed: 2, skipped: 1, failed: 0) - with hidden statements: 2" in markdown
     assert "## Skipped" in markdown and "compiler runtime routine" in markdown
     task = bn.BackgroundTaskThread.started[-1]
@@ -162,7 +162,7 @@ def test_scan_command(registered):
 
 
 def test_scan_command_can_be_cancelled(registered, monkeypatch):
-    view, _functions = make_view((vectors.UDF_QUICK_GROW_SESSION, "a"), (vectors.BSEARCH, "b"))
+    view, _functions = make_view((vectors.GS_BASIC, "a"), (vectors.CFG_CHECKED_CALLBACK, "b"))
     original = plugin.HiderTask.is_cancelled
     monkeypatch.setattr(plugin.HiderTask, "is_cancelled", lambda self: True)
     plugin._cmd_scan(view)
@@ -171,13 +171,13 @@ def test_scan_command_can_be_cancelled(registered, monkeypatch):
 
 
 def test_export_command_writes_readable_json(registered, tmp_path):
-    view, _functions = make_view((vectors.UDF_QUICK_GROW_SESSION, "UdfQuickGrowSession"), (vectors.BSEARCH, "bsearch"))
+    view, _functions = make_view((vectors.GS_BASIC, "send_packet"), (vectors.CFG_CHECKED_CALLBACK, "find_entry"))
     path = tmp_path / "scan.json"
     bn.INTERACTION.save_filename = str(path)
     plugin._cmd_export(view)
-    assert ("save", "Scan all functions and save as JSON", "JSON (*.json)", "udfs-boilerplate.json") in bn.INTERACTION.prompts
+    assert ("save", "Scan all functions and save as JSON", "JSON (*.json)", "driver-boilerplate.json") in bn.INTERACTION.prompts
     scan = scan_from_json(path.read_bytes())
-    assert [function.name for function in scan.functions] == ["UdfQuickGrowSession", "bsearch"]
+    assert [function.name for function in scan.functions] == ["send_packet", "find_entry"]
     assert scan.totals()["hidden_statements"] == 4
     assert any(level == "info" and str(path) in text for level, text in bn.LOG)
     assert view.reports == []
@@ -188,7 +188,7 @@ def test_export_command_writes_readable_json(registered, tmp_path):
 
 
 def test_export_command_reports_a_cancelled_scan(registered, tmp_path, monkeypatch):
-    view, _functions = make_view((vectors.UDF_QUICK_GROW_SESSION, "a"), (vectors.BSEARCH, "b"))
+    view, _functions = make_view((vectors.GS_BASIC, "a"), (vectors.CFG_CHECKED_CALLBACK, "b"))
     path = tmp_path / "partial.json"
     bn.INTERACTION.save_filename = str(path)
     monkeypatch.setattr(plugin.HiderTask, "is_cancelled", lambda self: True)
@@ -199,18 +199,18 @@ def test_export_command_reports_a_cancelled_scan(registered, tmp_path, monkeypat
 
 
 def test_export_command_accepts_bytes_and_cancel(registered, tmp_path):
-    view, _functions = make_view((vectors.WPP_SF_D, "WPP_SF_D"))
+    view, _functions = make_view((vectors.PLAIN_FORWARDER, "forward_message"))
     bn.INTERACTION.save_filename = None
     plugin._cmd_export(view)
     assert bn.BackgroundTaskThread.started == []
     path = tmp_path / "bytes.json"
     bn.INTERACTION.save_filename = os.fsencode(str(path))
     plugin._cmd_export(view)
-    assert scan_from_json(path.read_text(encoding="utf-8")).functions[0].name == "WPP_SF_D"
+    assert scan_from_json(path.read_text(encoding="utf-8")).functions[0].name == "forward_message"
 
 
 def test_task_failures_are_logged(registered, tmp_path):
-    view, _functions = make_view((vectors.WPP_SF_D, "WPP_SF_D"))
+    view, _functions = make_view((vectors.PLAIN_FORWARDER, "forward_message"))
     bn.INTERACTION.save_filename = str(tmp_path / "missing-dir" / "scan.json")
     plugin._cmd_export(view)
     task = bn.BackgroundTaskThread.started[-1]
@@ -222,7 +222,7 @@ def test_task_failures_are_logged(registered, tmp_path):
 
 
 def test_missing_hlil_is_reported_in_a_message_box(registered):
-    view, (function,) = make_view((vectors.WPP_SF_D, "sub_401000"))
+    view, (function,) = make_view((vectors.PLAIN_FORWARDER, "sub_401000"))
     function.set_hlil(None)
     plugin._cmd_listing(view, function)
     task = bn.BackgroundTaskThread.started[-1]
@@ -234,7 +234,7 @@ def test_missing_hlil_is_reported_in_a_message_box(registered):
 
 
 def test_unexpected_errors_are_reported_and_logged(registered, monkeypatch):
-    view, (function,) = make_view((vectors.WPP_SF_D, "f"))
+    view, (function,) = make_view((vectors.PLAIN_FORWARDER, "f"))
 
     def explode(*args, **kwargs):
         raise RuntimeError("kaboom")
@@ -303,7 +303,7 @@ def test_render_layer_registration_failure_is_logged(monkeypatch):
 
 
 def test_registered_render_layer_uses_view_settings(registered):
-    view, (function,) = make_view((vectors.UDF_QUICK_GROW_SESSION, "UdfQuickGrowSession"))
+    view, (function,) = make_view((vectors.GS_BASIC, "send_packet"))
     layer = bn.RenderLayer.registered[-1]
     lines = linear_lines(function.hlil_if_available, function)
     shown = layer.apply_to_high_level_il_body(function, lines)
@@ -311,16 +311,16 @@ def test_registered_render_layer_uses_view_settings(registered):
     assert len(shown) == len(lines) - 3 + 1
     assert text_of(shown)[0] == "/* Boilerplate Hider: 3 statements hidden (MSVC_GS) */"
     assert sum("boilerplate" in text.lower() for text in text_of(shown)) == 1
-    bn.Settings().set_string("boilerplateHider.markers", "per run", view, bn.SettingsScope.SettingsResourceScope)
+    bn.Settings().set_string("boilerplate_hider.markers", "per run", view, bn.SettingsScope.SettingsResourceScope)
     plugin.reset_caches()  # render callbacks reuse settings for SETTINGS_TTL seconds
     shown = layer.apply_to_high_level_il_body(function, lines)
     assert len(shown) == len(lines) - 3 + 2, "the two hidden runs become two comment lines"
     assert text_of(shown)[0] == "/* 2 boilerplate statements hidden (MSVC_GS) */"
     assert "/* 1 boilerplate statement hidden (MSVC_GS) */" in text_of(shown)
-    bn.Settings().set_string("boilerplateHider.markers", "off", view, bn.SettingsScope.SettingsResourceScope)
+    bn.Settings().set_string("boilerplate_hider.markers", "off", view, bn.SettingsScope.SettingsResourceScope)
     plugin.reset_caches()
     assert len(layer.apply_to_high_level_il_body(function, lines)) == len(lines) - 3
-    bn.Settings().set_bool("boilerplateHider.msvcGs", False, view, bn.SettingsScope.SettingsResourceScope)
+    bn.Settings().set_bool("boilerplate_hider.msvcGs", False, view, bn.SettingsScope.SettingsResourceScope)
     plugin.reset_caches()
     assert text_of(layer.apply_to_high_level_il_body(function, lines)) == text_of(lines)
 
@@ -330,7 +330,7 @@ def test_render_settings_are_reused_briefly(registered, monkeypatch):
     first = plugin.render_settings(view)
     assert plugin.render_settings(view) is first, "served from the short-lived cache"
     assert first[2].markers == "per function", "the default"
-    bn.Settings().set_string("boilerplateHider.markers", "off", view, bn.SettingsScope.SettingsResourceScope)
+    bn.Settings().set_string("boilerplate_hider.markers", "off", view, bn.SettingsScope.SettingsResourceScope)
     assert plugin.render_settings(view)[2].markers == "per function", "still cached"
     clock = [plugin.time.monotonic() + plugin.SETTINGS_TTL + 1]
     monkeypatch.setattr(plugin.time, "monotonic", lambda: clock[0])
@@ -355,17 +355,17 @@ def test_engines_are_shared_per_configuration(registered):
     for limit in range(100, 100 + 20):
         plugin._engine(("CFG",), limit)
     assert len(plugin._ENGINES) == 16
-    bn.Settings().set_bool("boilerplateHider.msvcRtc", True)
+    bn.Settings().set_bool("boilerplate_hider.msvcRtc", True)
     assert "MSVC_RTC" in plugin.engine_for_view(None)[0].enabled_names()
 
 
 def _prototype_view():
     view, functions = make_view(
-        (vectors.SHARED_EPILOGUE, "__security_check_cookie"),
-        (vectors.WPP_SF_D, "__stack_chk_fail"),
-        (vectors.WPP_SF_D, "_guard_check_icall"),
-        (vectors.WPP_SF_D, "__guard_check_icall_fptr"),
-        (vectors.WPP_SF_D, "main"),
+        (vectors.GS_SHARED_EPILOGUE, "__security_check_cookie"),
+        (vectors.PLAIN_FORWARDER, "__stack_chk_fail"),
+        (vectors.PLAIN_FORWARDER, "_guard_check_icall"),
+        (vectors.PLAIN_FORWARDER, "__guard_check_icall_fptr"),
+        (vectors.PLAIN_FORWARDER, "main"),
     )
     functions[2].return_type = bn.Type.void()
     functions[2].type_changes.clear()
@@ -395,13 +395,13 @@ def test_prototype_command_can_be_declined_and_reports_nothing_to_do(registered)
     plugin._cmd_prototypes(view)
     assert check.type_changes == [] and view.transactions == 0
     assert bn.BackgroundTaskThread.started[-1].result == 0
-    clean, _functions = make_view((vectors.WPP_SF_D, "main"))
+    clean, _functions = make_view((vectors.PLAIN_FORWARDER, "main"))
     plugin._cmd_prototypes(clean)
     assert bn.INTERACTION.message_boxes[-1][1].startswith("No runtime routine needs a new prototype")
 
 
 def test_prototype_preview_is_capped(registered):
-    specs = [(vectors.WPP_SF_D, "__security_check_cookie") for _ in range(plugin.MAX_PREVIEW_LINES + 3)]
+    specs = [(vectors.PLAIN_FORWARDER, "__security_check_cookie") for _ in range(plugin.MAX_PREVIEW_LINES + 3)]
     view, _functions = make_view(*specs)
     bn.INTERACTION.message_box_result = bn.MessageBoxButtonResult.NoButton
     plugin._cmd_prototypes(view)

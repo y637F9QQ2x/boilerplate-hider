@@ -20,7 +20,7 @@ import re
 from types import MappingProxyType
 from typing import FrozenSet, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
-from .errors import LimitExceeded, ParseError
+from .errors import LimitExceeded
 from .lexer import CHAR, IDENT, NUMBER, OP, STRING, Token, split_suffix, tokenize
 from .models import normalize_kind
 

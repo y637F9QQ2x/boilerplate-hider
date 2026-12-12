@@ -34,18 +34,18 @@ def report_for(vector, name=None, address=0x140001000):
 
 
 def sample_scan():
-    quick, _s, _a = report_for(vectors.UDF_QUICK_GROW_SESSION, "UdfQuickGrowSession", 0x14003E568)
-    mixed, _s, _a = report_for(vectors.RTL_RAISE_STATUS, "RtlRaiseStatus", 0x1402A7210)
-    kept, _s, _a = report_for(vectors.UDF_IS_8DOT3_NAME, "UdfIs8dot3Name", 0x140050A60)
-    runtime, _s, _a = report_for(vectors.GS_HANDLER_CHECK_COMMON, "__GSHandlerCheckCommon", 0x14001C034)
+    quick, _s, _a = report_for(vectors.GS_BASIC, "send_packet", 0x140002400)
+    mixed, _s, _a = report_for(vectors.GS_NORETURN_WITH_PROBE, "raise_fatal", 0x140006210)
+    kept, _s, _a = report_for(vectors.GS_COOKIE_REUSED, "check_short_name", 0x140003A60)
+    runtime, _s, _a = report_for(vectors.GS_RUNTIME_ROUTINE, "__GSHandlerCheckCommon", 0x140005034)
     failed = FunctionReport("broken", 0x140009000, 0, (), error="HiderError: no HLIL available")
     clean = FunctionReport("clean", None, 12, ())
-    return ScanReport("udfs.sys", HiderEngine().enabled_names(), (quick, mixed, kept, runtime, failed, clean), False, ("note | one",))
+    return ScanReport("driver.sys", HiderEngine().enabled_names(), (quick, mixed, kept, runtime, failed, clean), False, ("note | one",))
 
 
 def test_function_report_items():
-    report, stmts, analysis = report_for(vectors.UDF_QUICK_GROW_SESSION, "UdfQuickGrowSession", 0x14003E568)
-    assert report.name == "UdfQuickGrowSession" and report.address == 0x14003E568
+    report, stmts, analysis = report_for(vectors.GS_BASIC, "send_packet", 0x140002400)
+    assert report.name == "send_packet" and report.address == 0x140002400
     assert report.statements == len(stmts)
     assert [(item.index, item.pattern, item.role, item.hidden) for item in report.items] == [
         (0, "MSVC_GS", "declaration", True),
@@ -53,40 +53,40 @@ def test_function_report_items():
         (18, "MSVC_GS", "cookie check", True),
     ]
     assert report.items[1].text == "int64_t rax_1 = __security_cookie ^ &var_88"
-    assert report.items[1].address == 0x14003E568 + 4
+    assert report.items[1].address == 0x140002400 + 4
     assert report.hidden_count == 3 and report.counts() == {"MSVC_GS": 3}
     assert report.kept_items == ()
 
 
 def test_function_report_kept_items_follow_hidden_ones():
-    report, _stmts, _analysis = report_for(vectors.UDF_IS_8DOT3_NAME)
-    assert [(item.index, item.hidden) for item in report.items] == [(2, True), (44, True), (0, False), (1, False)]
+    report, _stmts, _analysis = report_for(vectors.GS_COOKIE_REUSED)
+    assert [(item.index, item.hidden) for item in report.items] == [(2, True), (20, True), (0, False), (1, False)]
     assert [item.index for item in report.kept_items] == [0, 1]
 
 
 def test_function_report_rejects_unknown_indices():
-    _report, stmts, analysis = report_for(vectors.UDF_QUICK_GROW_SESSION)
+    _report, stmts, analysis = report_for(vectors.GS_BASIC)
     with pytest.raises(ParseError):
         function_report("f", None, stmts[:5], analysis)
 
 
 def test_markdown_for_one_function():
-    report, _stmts, _analysis = report_for(vectors.UDF_QUICK_GROW_SESSION, "UdfQuickGrowSession", 0x14003E568)
+    report, _stmts, _analysis = report_for(vectors.GS_BASIC, "send_packet", 0x140002400)
     markdown = render_function_markdown(report)
-    assert markdown.startswith("# Boilerplate Hider: UdfQuickGrowSession\n")
+    assert markdown.startswith("# Boilerplate Hider: send\\_packet\n"), "the name is escaped in the heading"
     assert "3 of 20 statements hidden (MSVC_GS: 3)." in markdown
     assert (
-        "| [0x14003e56c](binaryninja://?expr=0x14003e56c) | MSVC_GS | cookie setup | `int64_t rax_1 = __security_cookie ^ &var_88` |"
+        "| [0x140002404](binaryninja://?expr=0x140002404) | MSVC_GS | cookie setup | `int64_t rax_1 = __security_cookie ^ &var_88` |"
         in markdown
     )
-    assert "Function `UdfQuickGrowSession` at [0x14003e568](binaryninja://?expr=0x14003e568)." in markdown
+    assert "Function `send_packet` at [0x140002400](binaryninja://?expr=0x140002400)." in markdown
     assert "Patterns: MSVC_GS, GCC_STACK_PROTECTOR, CFG, CHKSTK." in markdown
     assert "## Recognised but kept visible" not in markdown
-    kept, _s, _a = report_for(vectors.UDF_IS_8DOT3_NAME, "UdfIs8dot3Name")
+    kept, _s, _a = report_for(vectors.GS_COOKIE_REUSED, "check_short_name")
     assert "## Recognised but kept visible" in render_function_markdown(kept, "Title")
-    nothing, _s, _a = report_for(vectors.WPP_SF_D, "WPP_SF_D")
+    nothing, _s, _a = report_for(vectors.PLAIN_FORWARDER, "forward_message")
     assert "No boilerplate recognised." in render_function_markdown(nothing)
-    skipped, _s, _a = report_for(vectors.GS_HANDLER_CHECK_COMMON, "__GSHandlerCheckCommon")
+    skipped, _s, _a = report_for(vectors.GS_RUNTIME_ROUTINE, "__GSHandlerCheckCommon")
     assert "Not analysed: this function is itself a compiler runtime routine" in render_function_markdown(skipped)
     failed = FunctionReport("broken|name`x", None, 0, (), error="no HLIL")
     text = render_function_markdown(failed)
@@ -104,12 +104,12 @@ def test_cells_are_table_safe():
 
 
 def test_listing_removes_hidden_statements_and_indents():
-    report, stmts, analysis = report_for(vectors.UDF_QUICK_GROW_SESSION)
+    report, stmts, analysis = report_for(vectors.GS_BASIC)
     listing = render_listing(stmts, analysis.hidden, "Boilerplate Hider: 3 hidden\nsecond line")
     lines = listing.splitlines()
     assert lines[0] == "// Boilerplate Hider: 3 hidden" and lines[1] == "// second line"
     assert "__security_cookie" not in listing and "__security_check_cookie" not in listing
-    assert "    KeDelayExecutionThread(0, 0, &Interval)" in lines
+    assert "    wait_for_reply(arg1, 0x3e8, &header)" in lines
     assert lines[-1] == "return result"
     assert listing.endswith("\n")
     multi = render_listing([Statement(0, "a {\nb\n}", depth=1), Statement(1, "", depth=0)], set())
@@ -132,14 +132,14 @@ def test_scan_totals_and_markdown():
         "functions_per_pattern": {"CHKSTK": 1, "MSVC_GS": 3},
     }
     markdown = render_scan_markdown(scan)
-    assert markdown.startswith("# Boilerplate Hider scan: udfs.sys")
+    assert markdown.startswith("# Boilerplate Hider scan: driver.sys")
     assert "| MSVC_GS | 6 | 3 |" in markdown and "| CHKSTK | 1 | 1 |" in markdown
-    link = "[UdfQuickGrowSession](binaryninja://?expr=0x14003e568) | [0x14003e568](binaryninja://?expr=0x14003e568)"
+    link = "[send\\_packet](binaryninja://?expr=0x140002400) | [0x140002400](binaryninja://?expr=0x140002400)"
     assert "| %s | 3 | 1 | 0 |" % link not in markdown  # column order is CHKSTK, MSVC_GS
     assert "| %s | 3 | 0 | 3 |" % link in markdown
     assert "Functions scanned: 6 (analysed: 4, skipped: 1, failed: 1) - with hidden statements: 3" in markdown
     assert "## Skipped" in markdown
-    assert "- [\\_\\_GSHandlerCheckCommon](binaryninja://?expr=0x14001c034): this function is itself" in markdown
+    assert "- [\\_\\_GSHandlerCheckCommon](binaryninja://?expr=0x140005034): this function is itself" in markdown
     assert "- note \\| one" in markdown
     assert "## Not analysed" in markdown and "no HLIL available" in markdown
     short = render_scan_markdown(scan, "T", max_rows=1)
@@ -256,7 +256,7 @@ from boilerplate_hider.core.report import NOTHING_FOUND_HINT, address_link, expl
 
 
 def test_kept_items_say_why():
-    report, _s, _a = report_for(vectors.UDF_IS_8DOT3_NAME, "UdfIs8dot3Name")
+    report, _s, _a = report_for(vectors.GS_COOKIE_REUSED, "check_short_name")
     reasons = {item.index: item.reason for item in report.kept_items}
     assert reasons == {0: "declares a variable that visible code uses", 1: "its value is read by visible code"}
     assert all(item.reason == "" for item in report.hidden_items)
@@ -288,7 +288,7 @@ def test_folded_checks_and_hints_are_reported():
 
 
 def test_nothing_found_explains_the_usual_causes():
-    nothing, _s, _a = report_for(vectors.WPP_SF_D, "WPP_SF_D")
+    nothing, _s, _a = report_for(vectors.PLAIN_FORWARDER, "forward_message")
     markdown = render_function_markdown(nothing)
     assert "No boilerplate recognised." in markdown and NOTHING_FOUND_HINT in markdown
     none_enabled = FunctionReport("f", None, 2, (), patterns=())
@@ -302,7 +302,7 @@ def test_nothing_found_explains_the_usual_causes():
 def test_skip_reasons_are_explained():
     assert explain_skip("runtime routine").startswith("this function is itself a compiler runtime routine")
     assert explain_skip("too many statements") == (
-        "it has too many HLIL statements; raise the limit with the setting boilerplateHider.maxStatements "
+        "it has too many HLIL statements; raise the limit with the setting boilerplate_hider.maxStatements "
         "(Settings > Boilerplate Hider)"
     )
     assert explain_skip("more than 20000 statements").startswith("it has more than 20000 HLIL statements;")
@@ -343,7 +343,7 @@ def test_version_1_documents_still_load():
 
 
 def test_function_patterns_are_written_only_when_they_differ():
-    report, _s, _a = report_for(vectors.UDF_QUICK_GROW_SESSION, "q")
+    report, _s, _a = report_for(vectors.GS_BASIC, "q")
     scan = ScanReport("b", report.patterns, (report,))
     assert "patterns" not in json.loads(scan_to_json(scan))["functions"][0]
     other = ScanReport("b", ("CFG",), (report,))
@@ -369,3 +369,37 @@ def test_report_item_reason_round_trip_and_validation():
         ReportItem(1, 0x10, 0, "CFG", "r", "x()", True, "r" * 300)
     with pytest.raises(ParseError):
         ScanReport("b", (), (), total=-2)
+
+
+def _outside_code_spans(text):
+    """``text`` without its inline code spans (their content is shown literally)."""
+    import re
+
+    return re.sub(r"`[^`\n]*`", "", text)
+
+
+def test_names_and_errors_from_the_binary_cannot_inject_markdown():
+    name = "[x](https://evil.example) <b>y</b>"
+    error = "HiderError: no HLIL is available for [x](https://evil.example) <b>y</b>"
+    failed = FunctionReport(name, 0x401000, 0, (), error=error)
+    markdown = render_function_markdown(failed, "Boilerplate Hider: a.exe / [x](https://evil.example)")
+    for text in (markdown, render_function_markdown(failed)):
+        outside = _outside_code_spans(text)
+        assert "[x](" not in outside and "<b>" not in outside, text
+        assert r"\[x\]" in text
+    assert markdown.startswith("# Boilerplate Hider: a.exe / \\[x\\](https://evil.example)\n")
+    assert r"Not analysed: HiderError: no HLIL is available for \[x\](https://evil.example) \<b\>y\</b\>" in markdown
+    scan = ScanReport("[x](https://evil.example).exe", (), (failed, FunctionReport(name, None, 0, (), error=error)))
+    for text in (render_scan_markdown(scan), render_scan_markdown(scan, "Boilerplate Hider scan: <b>a.exe</b>")):
+        outside = _outside_code_spans(text)
+        assert "[x](" not in outside and "<b>" not in outside, text
+        assert r"\[x\]" in text
+    assert "## Not analysed" in render_scan_markdown(scan)
+
+
+def test_too_complex_functions_are_explained():
+    from boilerplate_hider.core.engine import SKIP_TOO_COMPLEX
+
+    assert explain_skip(SKIP_TOO_COMPLEX) == "it is too complex to analyse within the plugin's work limit, so nothing is hidden"
+    report = FunctionReport("f", 0x401000, 9, (), skipped=SKIP_TOO_COMPLEX)
+    assert "Not analysed: it is too complex to analyse" in render_function_markdown(report)

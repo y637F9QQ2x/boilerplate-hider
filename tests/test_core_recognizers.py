@@ -454,3 +454,164 @@ def test_opaque_statements_keep_their_inputs_visible():
         (0, "HLIL_RET", "return 0"),
     ]
     assert MsvcGsRecognizer().recognize(statements(rows)) == [3]
+
+
+# --------------------------------------------------------------------------
+# Regression: a copy tested against a constant is not a canary check
+# --------------------------------------------------------------------------
+def _hidden(rows, platform="linux-x86_64", view_type="", distrusted=()):
+    analysis = HiderEngine().analyze_detailed(
+        statements(rows), "f", platform=platform, view_type=view_type, distrusted=distrusted
+    )
+    return set(analysis.hidden), set(analysis.unwrapped)
+
+
+def test_a_copy_compared_with_zero_never_hides_code_that_runs():
+    # the canary is never 0: the if never returns and sub_401000() always runs
+    rows = [
+        (0, "HLIL_VAR_INIT", "int64_t rax = *(fsbase + 0x28)"),
+        (0, "HLIL_CALL", 'puts("hi")'),
+        (0, "HLIL_IF", "if (rax == 0)"),
+        (1, "HLIL_RET", "return 0"),
+        (0, "HLIL_CALL", "sub_401000()"),
+        (0, "HLIL_NORET", "noreturn"),
+    ]
+    hidden, unwrapped = _hidden(rows)
+    assert 4 not in hidden and 2 not in hidden and unwrapped == set()
+    # the same fold with a condition that always takes the return is fine
+    rows[2] = (0, "HLIL_IF", "if (rax != 0)")
+    assert _hidden(rows) == ({0, 2, 4, 5}, {2})
+
+
+def test_an_abort_that_always_runs_is_not_hidden():
+    rows = [
+        (0, "HLIL_VAR_INIT", "int64_t rax = __stack_chk_guard", ["__stack_chk_guard"]),
+        (0, "HLIL_CALL", 'puts("hi")'),
+        (0, "HLIL_IF", "if (rax != 0)"),
+        (1, "HLIL_CALL", "__stack_chk_fail()", ["__stack_chk_fail"]),
+        (1, "HLIL_NORET", "noreturn"),
+        (0, "HLIL_RET", "return 0"),
+    ]
+    hidden, _ = _hidden(rows)
+    assert not hidden & {2, 3, 4}
+    rows[2] = (0, "HLIL_IF", "if (!rax)")  # never true: the failure never runs
+    assert {2, 3, 4} <= _hidden(rows)[0]
+
+
+@pytest.mark.parametrize(
+    "setup, condition",
+    [
+        ("int64_t rax = *(fsbase + 0x28) ^ 1", "if (rax == *(fsbase + 0x28))"),
+        ("int64_t rax = *(fsbase + 0x28)", "if (rax == 5)"),
+        ("int64_t rax = *(fsbase + 0x28)", "if (rax == rax)"),
+        ("int64_t rax = *(fsbase + 0x28)", "if ((rax ^ rax) == 0)"),
+        ("int64_t rax = *(fsbase + 0x28)", "if ((rax ^ 1) == 0)"),
+    ],
+)
+def test_fixed_or_meaningless_comparisons_are_not_checks(setup, condition):
+    rows = [
+        (0, "HLIL_VAR_INIT", setup),
+        (0, "HLIL_CALL", 'puts("hi")'),
+        (0, "HLIL_IF", condition),
+        (1, "HLIL_CALL", "__stack_chk_fail()", ["__stack_chk_fail"]),
+        (1, "HLIL_NORET", "noreturn"),
+        (0, "HLIL_RET", "return 0"),
+    ]
+    assert not _hidden(rows)[0] & {2, 3, 4}
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [
+            (0, "HLIL_VAR_INIT", "int64_t var_10 = *(fsbase + 0x28)"),
+            (0, "HLIL_CALL", 'puts("hi")'),
+            (0, "HLIL_VAR_INIT", "int64_t rdx_1 = var_10 - *(fsbase + 0x28)"),
+            (0, "HLIL_IF", "if (rdx_1 == 0)"),
+            (1, "HLIL_RET", "return 0"),
+            (0, "HLIL_CALL", "__stack_chk_fail()", ["__stack_chk_fail"]),
+            (0, "HLIL_NORET", "noreturn"),
+        ],
+        [
+            (0, "HLIL_VAR_INIT", "int64_t var_10 = *(fsbase + 0x28)"),
+            (0, "HLIL_CALL", 'puts("hi")'),
+            (0, "HLIL_VAR_INIT", "int64_t rdx = *(fsbase + 0x28)"),
+            (0, "HLIL_IF", "if (var_10 == rdx)"),
+            (1, "HLIL_RET", "return 0"),
+            (0, "HLIL_CALL", "__stack_chk_fail()", ["__stack_chk_fail"]),
+            (0, "HLIL_NORET", "noreturn"),
+        ],
+    ],
+)
+def test_real_checks_still_fold(rows):
+    hidden, unwrapped = _hidden(rows)
+    assert hidden == {0, 2, 3, 5, 6} and unwrapped == {3}
+
+
+def test_msvc_copy_compared_with_zero_is_not_a_cookie_check():
+    rows = [
+        (0, "HLIL_VAR_INIT", "int64_t var_10 = __security_cookie ^ &var_58", ["__security_cookie"]),
+        (0, "HLIL_CALL", 'puts("hi")'),
+        (0, "HLIL_IF", "if (var_10 == 0)"),
+        (1, "HLIL_RET", "return 0"),
+        (0, "HLIL_CALL", "__report_gsfailure()", ["__report_gsfailure"]),
+        (0, "HLIL_NORET", "noreturn"),
+    ]
+    hidden, unwrapped = _hidden(rows, "windows-x86_64", "PE")
+    assert not hidden & {2, 4} and unwrapped == set()
+    rows[2] = (0, "HLIL_IF", "if ((var_10 ^ &var_58) == __security_cookie)")
+    assert _hidden(rows, "windows-x86_64", "PE") == ({0, 2, 4, 5}, {2})
+
+
+def test_value_kind_depth_is_capped():
+    from boilerplate_hider.core.recognizers import MAX_VALUE_DEPTH, value_kind
+    from boilerplate_hider.core.syntax import Cast
+
+    node = Name("rax")
+    for _ in range(MAX_VALUE_DEPTH + 2):
+        node = Cast("int64_t", node)
+    assert value_kind(node, lambda n: "taint" if type(n) is Name else None, {"rax": ("copy", 0)}, frozenset()) is None
+    assert value_kind(None, lambda n: None, {}, frozenset()) is None
+
+
+# --------------------------------------------------------------------------
+# Regression: unnamed-callee matches honour the distrusted names
+# --------------------------------------------------------------------------
+def test_unnamed_check_call_honours_distrust():
+    rows = [
+        (0, "HLIL_VAR_INIT", "int64_t var_10 = __security_cookie ^ &var_58", ["__security_cookie"]),
+        (0, "HLIL_CALL", 'puts("hi")'),
+        (0, "HLIL_CALL", "sub_140001000(var_10 ^ &var_58)", ["sub_140001000"]),
+        (0, "HLIL_RET", "return 0"),
+    ]
+    assert _hidden(rows, "windows-x86_64", "PE")[0] == {0, 2}
+    assert 2 not in _hidden(rows, "windows-x86_64", "PE", distrusted=["sub_140001000"])[0]
+
+
+def test_unnamed_failure_call_honours_distrust():
+    rows = [
+        (0, "HLIL_VAR_INIT", "int64_t rax = *(fsbase + 0x28)"),
+        (0, "HLIL_CALL", 'puts("hi")'),
+        (0, "HLIL_IF", "if (rax != *(fsbase + 0x28))"),
+        (1, "HLIL_CALL", "sub_41b740()", ["sub_41b740"]),
+        (1, "HLIL_NORET", "noreturn"),
+        (0, "HLIL_RET", "return 0"),
+    ]
+    assert {2, 3, 4} <= _hidden(rows)[0]
+    assert not _hidden(rows, distrusted=["sub_41b740"])[0] & {2, 3, 4}
+
+
+def test_value_kind_and_comparison_edge_cases():
+    from boilerplate_hider.core.recognizers import _comparison, value_kind
+
+    def leaf(node):
+        if type(node) is Name:
+            return {"g": "guard", "c": "taint", "o": "other"}.get(node.text)
+        return None
+
+    kinds = {"c": ("copy", 0)}
+    ops = frozenset({"^", "==", "!="})
+    assert value_kind(parse_statement("if (o == c)").expr, leaf, kinds, ops) is None, "an unknown leaf category"
+    assert value_kind(parse_statement("if (f(c) == g)").expr, leaf, kinds, ops) is None, "a call is no canary value"
+    assert value_kind(parse_statement("if (c == g)").expr, leaf, kinds, ops) == ("diff",)
+    assert _comparison(parse_statement("return 0"), leaf, ops, kinds) is None, "no condition"

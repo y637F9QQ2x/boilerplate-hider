@@ -403,3 +403,19 @@ def test_too_complex_functions_are_explained():
     assert explain_skip(SKIP_TOO_COMPLEX) == "it is too complex to analyse within the plugin's work limit, so nothing is hidden"
     report = FunctionReport("f", 0x401000, 9, (), skipped=SKIP_TOO_COMPLEX)
     assert "Not analysed: it is too complex to analyse" in render_function_markdown(report)
+
+
+def test_notes_naming_binary_symbols_cannot_inject_links_or_html():
+    from boilerplate_hider.core.report import ScanReport
+
+    name = "[click](http://evil.example/x)<b>bold</b>`x`|!__chkstk"
+    stmts = statements([(0, "HLIL_CALL", "%s(0x1000)" % name, [name]), (0, "HLIL_RET", "return 0")])
+    analysis = HiderEngine().analyze_detailed(stmts, "f", distrusted=[name])
+    report = function_report("f", 0x401000, stmts, analysis)
+    assert report.notes and name in report.notes[0], "the stored note keeps the raw name"
+    for markdown in (
+        render_function_markdown(report),
+        render_scan_markdown(ScanReport("a.bin", HiderEngine().enabled_names(), (report,), False, report.notes)),
+    ):
+        assert "[click](http" not in markdown and "<b>" not in markdown and "`x`" not in markdown
+        assert r"\[click\](http://evil.example/x)\<b\>bold\</b\>\`x\`\|!__chkstk is a routine" in markdown

@@ -34,11 +34,11 @@ import os
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import binaryninja as bn
 
-from .core.context import FunctionContext
+from .core.context import MAX_DISTRUSTED, FunctionContext
 from .core.engine import SKIP_RUNTIME, SKIP_TOO_COMPLEX, SKIP_TOO_LARGE, Analysis, HiderEngine
 from .core.errors import HiderError, LimitExceeded, ParseError
 from .core.models import MAX_DEPTH, MAX_REFS, MAX_STATEMENT_TEXT, Statement
@@ -49,6 +49,7 @@ from .core.names import (
     MAX_TARGET_CHARS,
     STACK_FAIL_SYMBOLS,
     canonical,
+    is_default_name,
     is_unconditional_routine,
 )
 from .core.report import MAX_SETTING_KEY, FunctionReport, ScanReport, explain_skip, function_report, render_listing
@@ -122,7 +123,9 @@ KNOWN_VARS_THRESHOLD = 2048
 # the /RTC checks) but is larger than this is not that routine: calls to it stay
 # visible.  The real routines are a few dozen to a few hundred bytes.
 MAX_RUNTIME_ROUTINE_BYTES = 0x400
-MAX_CODE_TARGETS = 64  # called routines checked per function
+MAX_CODE_TARGETS = 64  # called routines checked per function (per kind: runtime names, default names)
+MAX_CODE_ADDRESSES = 2 * MAX_CODE_TARGETS  # code addresses whose size is looked up per function (per kind)
+MAX_UNMEASURED_TARGETS = MAX_DISTRUSTED - 2 * MAX_CODE_TARGETS  # callees that could not be measured
 
 MARKERS_OFF = "off"
 MARKERS_PER_RUN = "per run"
@@ -190,11 +193,13 @@ def _symbol_token_types() -> FrozenSet[Any]:
     return _token_types(_SYMBOL_TOKEN_TYPES)
 
 
-def _render(node: Any, symbol_types: FrozenSet[Any], code_targets: Optional[Dict[str, int]] = None) -> Tuple[str, List[str]]:
+def _render(node: Any, symbol_types: FrozenSet[Any], code_targets: Optional["CodeTargets"] = None) -> Tuple[str, List[str]]:
     """Text of ``node``'s tokens and the names of the symbols among them.
 
-    With ``code_targets``, the address of each code symbol named like a
-    routine that is hidden by name alone is recorded there (name -> address).
+    With ``code_targets`` (a :class:`CodeTargets`), the address of each code
+    symbol named like a routine that is hidden by name alone, or carrying a
+    default name (``sub_401000``), is recorded there (name -> set of
+    addresses, within its bounds).
     """
     if node is None:
         return "", []
@@ -219,15 +224,72 @@ def _render(node: Any, symbol_types: FrozenSet[Any], code_targets: Optional[Dict
     return "".join(parts), refs
 
 
-def _record_code_target(token: Any, text: str, code_targets: Dict[str, int]) -> None:
-    if text in code_targets or len(code_targets) >= MAX_CODE_TARGETS:
-        return
+class CodeTargets:
+    """Code addresses of the callees whose size decides whether they are trusted.
+
+    ``named`` maps names like a runtime routine hidden by name alone
+    (``__chkstk``) to every code address a call token of that name points at:
+    at most :data:`MAX_CODE_TARGETS` names and :data:`MAX_CODE_ADDRESSES`
+    addresses.  Such a name that does not fit is ``unmeasured`` and never
+    trusted (fail closed); past :data:`MAX_UNMEASURED_TARGETS` of those
+    ``overflow`` is set and the function is not analysed.
+
+    ``unnamed`` does the same, within its own bounds of the same size, for
+    default names (``sub_401000``, matched only by where they are called), so
+    that a large one is never taken for __security_check_cookie or
+    __stack_chk_fail.  A default name that does not fit is simply not
+    measured and stays trusted: a stripped function may call many more
+    distinct ``sub_`` routines than are measured before its canary or cookie
+    check, which comes last and must still be recognised.
+    """
+
+    __slots__ = ("named", "unnamed", "unmeasured", "overflow", "_named_addresses", "_unnamed_addresses")
+
+    def __init__(self) -> None:
+        self.named: Dict[str, Set[int]] = {}
+        self.unnamed: Dict[str, Set[int]] = {}
+        self.unmeasured: Set[str] = set()
+        self.overflow = False
+        self._named_addresses = 0
+        self._unnamed_addresses = 0
+
+    def add(self, text: str, address: int) -> None:
+        if is_unconditional_routine(text):
+            self._add_named(text, address)
+        elif is_default_name(text):
+            found = self.unnamed.get(text)
+            if found is not None and address in found:
+                return
+            if (found is None and len(self.unnamed) >= MAX_CODE_TARGETS) or self._unnamed_addresses >= MAX_CODE_ADDRESSES:
+                return  # no room to measure it: trusted by position, as without measuring
+            self.unnamed.setdefault(text, set()).add(address)
+            self._unnamed_addresses += 1
+
+    def _add_named(self, text: str, address: int) -> None:
+        if text in self.unmeasured:
+            return
+        found = self.named.get(text)
+        if found is not None and address in found:
+            return
+        if (found is None and len(self.named) >= MAX_CODE_TARGETS) or self._named_addresses >= MAX_CODE_ADDRESSES:
+            # no room to measure this target: fail closed (a name recorded before
+            # is dropped as well, since one of its targets stays unknown)
+            self.named.pop(text, None)
+            if len(self.unmeasured) < MAX_UNMEASURED_TARGETS:
+                self.unmeasured.add(text)
+            else:
+                self.overflow = True
+            return
+        self.named.setdefault(text, set()).add(address)
+        self._named_addresses += 1
+
+
+def _record_code_target(token: Any, text: str, code_targets: CodeTargets) -> None:
     kind = getattr(getattr(token, "type", None), "name", None)
     value = getattr(token, "value", None)
     if kind != "CodeSymbolToken" or not isinstance(value, int) or isinstance(value, bool) or value < 0:
         return
-    if is_unconditional_routine(text):
-        code_targets[text] = value
+    code_targets.add(text, value)
 
 
 def _variable_names(variables: Any) -> Optional[List[str]]:
@@ -254,12 +316,18 @@ def _known_vars(node: Any, text: str) -> Tuple[Optional[List[str]], Optional[Lis
         return None, None
     try:
         reads = _variable_names(node.vars_read) if node is not None else None
-        writes = _variable_names(node.vars_written) if reads is not None else None
+        # vars_read leaves out variables whose address is taken (&var_10), but
+        # code that takes a variable's address depends on it like a read does
+        taken = _variable_names(getattr(node, "vars_address_taken", ())) if reads is not None else None
+        writes = _variable_names(node.vars_written) if taken is not None else None
     except Exception:
         return None, None
-    if reads is None or writes is None:
+    if reads is None or taken is None or writes is None:
         return None, None
-    return reads, writes
+    extra = [name for name in taken if name not in reads]
+    if len(reads) + len(extra) > MAX_REFS:
+        return None, None  # more names than a statement may list: treat it as unknown
+    return reads + extra, writes
 
 
 def _address_of(node: Any) -> Optional[int]:
@@ -298,7 +366,15 @@ class HlilStatements:
     statements: List[Statement]
     instructions: List[Optional[int]]
     truncated: bool = False
-    code_targets: Dict[str, int] = field(default_factory=dict)
+    #: runtime-routine names called and the code addresses they point at
+    code_targets: Dict[str, Set[int]] = field(default_factory=dict)
+    #: default names (``sub_...``) called and their code addresses
+    unnamed_targets: Dict[str, Set[int]] = field(default_factory=dict)
+    #: called runtime-routine names that could not be measured (never trusted)
+    unmeasured_targets: FrozenSet[str] = frozenset()
+    #: more runtime-routine names than can be measured or distrusted: the
+    #: function is not analysed (see :func:`prepare_hlil`)
+    too_many_targets: bool = False
 
 
 def statements_from_hlil(hlil: Any, max_statements: int = DEFAULT_MAX_STATEMENTS) -> HlilStatements:
@@ -313,7 +389,7 @@ def statements_from_hlil(hlil: Any, max_statements: int = DEFAULT_MAX_STATEMENTS
     if root is None:
         return HlilStatements(statements, instructions)
     symbol_types = _symbol_token_types()
-    code_targets: Dict[str, int] = {}
+    code_targets = CodeTargets()
     budget = max(16, 8 * max_statements)
     stack: List[Tuple[Any, ...]] = [("visit", root, 0)]
 
@@ -405,9 +481,18 @@ def statements_from_hlil(hlil: Any, max_statements: int = DEFAULT_MAX_STATEMENTS
             else:
                 text, refs = _render(node, symbol_types, code_targets)
                 emit(node, op, text, refs, depth, known=True)
+        truncated = False
     except _Truncated:
-        return HlilStatements(statements, instructions, True, code_targets)
-    return HlilStatements(statements, instructions, False, code_targets)
+        truncated = True
+    return HlilStatements(
+        statements,
+        instructions,
+        truncated,
+        code_targets.named,
+        code_targets.unnamed,
+        frozenset(code_targets.unmeasured),
+        code_targets.overflow,
+    )
 
 
 # --------------------------------------------------------------------------
@@ -505,7 +590,9 @@ class PreparedFunction:
     """A converted and parsed function, reusable under any engine configuration.
 
     ``context`` is ``None`` when the function has more than ``max_statements``
-    statements (``truncated``); such a function is never analysed.
+    statements (``truncated``) or cannot be analysed for another reason
+    (``skipped``, a skip reason such as :data:`~.core.engine.SKIP_TOO_COMPLEX`);
+    such a function is never analysed.
     """
 
     statements: List[Statement]
@@ -513,6 +600,7 @@ class PreparedFunction:
     truncated: bool
     max_statements: int
     context: Optional[FunctionContext] = None
+    skipped: str = ""
 
 
 def _hidden_instructions(statements: Sequence[Statement], instructions: Sequence[Optional[int]], hidden: FrozenSet[int]) -> FrozenSet[int]:
@@ -587,11 +675,17 @@ def prepare_hlil(
     collected = statements_from_hlil(hlil, max_statements)
     if collected.truncated:
         return PreparedFunction(collected.statements, collected.instructions, True, max_statements)
+    if collected.too_many_targets:
+        # more runtime-routine names than can be measured or distrusted: hide
+        # nothing rather than trust them by name
+        return PreparedFunction(collected.statements, collected.instructions, False, max_statements, None, SKIP_TOO_COMPLEX)
     context = engine.prepare(
         collected.statements,
         platform=_target_text(platform),
         view_type=_target_text(view_type),
-        distrusted=distrusted_routines(hlil, collected.code_targets),
+        distrusted=distrusted_routines(
+            hlil, collected.code_targets, collected.unmeasured_targets, collected.unnamed_targets
+        ),
     )
     return PreparedFunction(collected.statements, collected.instructions, False, max_statements, context)
 
@@ -604,41 +698,78 @@ def _function_size(function: Any) -> Optional[int]:
     return None
 
 
-def distrusted_routines(hlil: Any, code_targets: Dict[str, int]) -> FrozenSet[str]:
+def distrusted_routines(
+    hlil: Any,
+    code_targets: Mapping[str, Any],
+    unmeasured: Iterable[str] = (),
+    unnamed_targets: Optional[Mapping[str, Any]] = None,
+) -> FrozenSet[str]:
     """Called names that look like runtime routines but are large functions of this binary.
 
-    ``code_targets`` maps a called name to the address its code symbol token
-    points at (from :func:`statements_from_hlil`).  A target without a function
-    (an import, an external symbol) or without a known size is trusted.
+    ``code_targets`` maps a called name to the address (or the set of
+    addresses) its code symbol tokens point at (from :func:`statements_from_hlil`);
+    a name is distrusted when any of them is a large function.  A target
+    without a function (an import, an external symbol) or without a known size
+    is trusted.  ``unmeasured`` names (too many to look up) are always
+    distrusted, and so is every name of ``code_targets`` past
+    :data:`MAX_CODE_ADDRESSES` lookups.  ``unnamed_targets`` maps default names
+    (``sub_401000``) the same way, with lookups of their own: a large one is
+    distrusted, and one past the lookup bound stays trusted (see
+    :class:`CodeTargets`).
     """
-    if not code_targets:
-        return frozenset()
+    distrusted = set(unmeasured)
+    if not code_targets and not unnamed_targets:
+        return frozenset(distrusted)
     try:
         view = getattr(getattr(hlil, "source_function", None), "view", None)
         get_function_at = getattr(view, "get_function_at", None)
     except Exception:
-        return frozenset()
+        return frozenset(distrusted)
     if not callable(get_function_at):
-        return frozenset()
-    distrusted = set()
-    for name, address in list(code_targets.items())[:MAX_CODE_TARGETS]:
-        try:
-            size = _function_size(get_function_at(address))
-        except Exception:
-            continue
-        if size is not None and size > MAX_RUNTIME_ROUTINE_BYTES:
-            distrusted.add(name)
+        return frozenset(distrusted)
+    distrusted.update(_large_targets(get_function_at, code_targets, True))
+    distrusted.update(_large_targets(get_function_at, unnamed_targets or {}, False))
     return frozenset(distrusted)
+
+
+def _large_targets(get_function_at: Callable[[int], Any], targets: Mapping[str, Any], fail_closed: bool) -> Set[str]:
+    """Names in ``targets`` with a target larger than :data:`MAX_RUNTIME_ROUTINE_BYTES`,
+    after at most :data:`MAX_CODE_ADDRESSES` lookups; past them a name is
+    included when ``fail_closed`` and left out otherwise."""
+    found: Set[str] = set()
+    lookups = 0
+    for name, recorded in list(targets.items()):
+        addresses = sorted(recorded) if isinstance(recorded, (set, frozenset, list, tuple)) else [recorded]
+        for address in addresses:
+            if lookups >= MAX_CODE_ADDRESSES:
+                if fail_closed:
+                    found.add(name)  # not measured: never trusted
+                break
+            lookups += 1
+            try:
+                size = _function_size(get_function_at(address))
+            except Exception:
+                continue
+            if size is not None and size > MAX_RUNTIME_ROUTINE_BYTES:
+                found.add(name)
+                break
+    return found
 
 
 def analyze_prepared(prepared: PreparedFunction, engine: HiderEngine, function_name: str = "") -> FunctionAnalysis:
     """Run ``engine`` on a :class:`PreparedFunction`.
 
     Truncated functions hide nothing, and neither does a function the core
-    finds too complex to analyse within its work budget (skip reason
+    finds too complex to analyse within its work budget or that calls more
+    runtime-routine names than can be measured (skip reason
     :data:`~.core.engine.SKIP_TOO_COMPLEX`).
     """
     name = function_name[:4096] if isinstance(function_name, str) else ""
+    if prepared.skipped and not prepared.truncated:
+        # complete, but not analysable (e.g. too many callees to measure): say why
+        analysis = Analysis(len(prepared.statements), frozenset(), (), engine.enabled_names(), prepared.skipped)
+        plan = RenderPlan(statements=len(prepared.statements), skipped=prepared.skipped)
+        return FunctionAnalysis(prepared.statements, prepared.instructions, analysis, frozenset(), False, plan)
     if prepared.truncated or prepared.context is None:
         analysis = Analysis(
             len(prepared.statements), frozenset(), (), engine.enabled_names(), "more than %d statements" % prepared.max_statements

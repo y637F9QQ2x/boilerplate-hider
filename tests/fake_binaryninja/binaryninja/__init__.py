@@ -853,6 +853,7 @@ class HighLevelILInstruction:
         self.non_ssa_form: Optional["HighLevelILInstruction"] = None
         self.variables_read: Optional[List[Any]] = None
         self.variables_written: Optional[List[Any]] = None
+        self.variables_address_taken: Optional[List[Any]] = None
         for name in _OPERAND_NAMES:
             setattr(self, name, operands.pop(name, None))
         if operands:
@@ -886,6 +887,10 @@ class HighLevelILInstruction:
     @property
     def vars_written(self) -> List[Any]:
         return list(self.variables_written or [])
+
+    @property
+    def vars_address_taken(self) -> List[Any]:
+        return list(self.variables_address_taken or [])
 
 
 @dataclass

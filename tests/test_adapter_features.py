@@ -28,7 +28,7 @@ from boilerplate_hider.bn_adapter import (
     statements_from_hlil,
     summary_text,
 )
-from boilerplate_hider.core.engine import HiderEngine
+from boilerplate_hider.core.engine import SKIP_TOO_COMPLEX, HiderEngine
 from boilerplate_hider.core.errors import ParseError
 from boilerplate_hider.core.models import Statement
 
@@ -753,3 +753,181 @@ def test_code_targets_are_bounded():
     assert len(collected.code_targets) == bn_adapter.MAX_CODE_TARGETS
     assert bn_adapter.distrusted_routines(object(), {}) == frozenset()
     assert bn_adapter.distrusted_routines(object(), {"__chkstk": 1}) == frozenset()
+
+
+def _caller_of_targets(calls, sizes):
+    """A function making ``calls`` (``(name, target)`` pairs, each ``name(0x1000)``)
+    with a local function of ``sizes[target]`` bytes at each target."""
+    from hlil_builder import Builder
+
+    view = bn.BinaryView(b"\x00" * 16, filename="C:/samples/sample.exe")
+    for target, size in sizes.items():
+        routine = bn.Function(view, target, "routine_%x" % target)
+        routine.total_bytes = size
+        view.add_function_object(routine)
+    builder = Builder()
+    nodes = [builder.stmt(bn.HighLevelILOperation.HLIL_CALL, "work(arg1)", ["work"])]
+    for name, target in calls:
+        call = builder.stmt(bn.HighLevelILOperation.HLIL_CALL, "%s(0x1000)" % name, [name])
+        for token in call.tokens:
+            if token.text == name:
+                token.value = target
+        nodes.append(call)
+    nodes.append(builder.stmt(bn.HighLevelILOperation.HLIL_RET, "return 0"))
+    function = bn.Function(view, 0x140001000, "caller")
+    builder.finish(nodes, function)
+    view.add_function_object(function)
+    return view, function
+
+
+def test_every_target_of_a_shared_name_is_measured():
+    limit = bn_adapter.MAX_RUNTIME_ROUTINE_BYTES
+    calls = [("__chkstk", 0x140009000), ("__chkstk", 0x14000A000)]
+    view, function = _caller_of_targets(calls, {0x140009000: 0x20, 0x14000A000: limit + 1})
+    assert bn_adapter.statements_from_hlil(function.hlil).code_targets == {"__chkstk": {0x140009000, 0x14000A000}}
+    assert bn_adapter.analyze_function(function, HiderEngine()).analysis.hidden == frozenset()
+    view, function = _caller_of_targets(calls, {0x140009000: 0x20, 0x14000A000: 0x30})
+    assert bn_adapter.analyze_function(function, HiderEngine()).analysis.hidden == {1, 2}
+
+
+def test_names_past_the_measuring_bound_are_not_trusted():
+    count = bn_adapter.MAX_CODE_TARGETS
+    calls = [("__chkstk@%d" % number, 0x140100000 + 0x100 * number) for number in range(count)]
+    calls.append(("__chkstk@99", 0x140900000))  # one more name: never measured
+    view, function = _caller_of_targets(calls, {target: 0x20 for _name, target in calls})
+    collected = bn_adapter.statements_from_hlil(function.hlil)
+    assert len(collected.code_targets) == count and collected.unmeasured_targets == {"__chkstk@99"}
+    hidden = bn_adapter.analyze_function(function, HiderEngine()).analysis.hidden
+    assert len(calls) not in hidden and set(range(1, count + 1)) <= hidden
+
+
+def test_address_budget_and_lookup_bound_fail_closed():
+    # one name with more targets than the address budget: dropped and distrusted
+    calls = [("__chkstk", 0x140100000 + 0x100 * number) for number in range(bn_adapter.MAX_CODE_ADDRESSES + 1)]
+    view, function = _caller_of_targets(calls, {})
+    collected = bn_adapter.statements_from_hlil(function.hlil)
+    assert collected.code_targets == {} and collected.unmeasured_targets == {"__chkstk"}
+    assert bn_adapter.analyze_function(function, HiderEngine()).analysis.hidden == frozenset()
+    # distrusted_routines stops looking up after MAX_CODE_ADDRESSES and distrusts the rest
+    routine = bn.Function(view, 0x140100000, "small")
+    routine.total_bytes = 0x20
+    view.add_function_object(routine)
+    many = {"__chkstk@%d" % number: {0x140100000} for number in range(bn_adapter.MAX_CODE_ADDRESSES + 1)}
+    assert bn_adapter.distrusted_routines(function.hlil, many, ["x"]) == {"x", "__chkstk@%d" % bn_adapter.MAX_CODE_ADDRESSES}
+
+
+def test_too_many_unmeasured_names_hide_nothing(monkeypatch):
+    monkeypatch.setattr(bn_adapter, "MAX_CODE_TARGETS", 1)
+    monkeypatch.setattr(bn_adapter, "MAX_UNMEASURED_TARGETS", 1)
+    calls = [("__chkstk@%d" % number, 0x140100000 + 0x100 * number) for number in range(3)]
+    view, function = _caller_of_targets(calls, {})
+    collected = bn_adapter.statements_from_hlil(function.hlil)
+    assert collected.too_many_targets and not collected.truncated, "every statement was collected"
+    result = bn_adapter.analyze_function(function, HiderEngine())
+    assert result.analysis.hidden == frozenset() and not result.truncated
+    # the skip names the real reason, not "more than N statements"
+    assert result.analysis.skipped == SKIP_TOO_COMPLEX and result.plan.skipped == SKIP_TOO_COMPLEX
+
+
+def test_large_unnamed_callees_are_not_matched_by_position():
+    """``sub_...(cookie ^ frame)`` is taken as __security_check_cookie only when it is small."""
+    from hlil_builder import Builder
+
+    for size, expected in ((0x10000, frozenset()), (0x20, {0, 1})):
+        view = bn.BinaryView(b"\x00" * 16, filename="C:/samples/sample.exe")
+        view.view_type = "PE"
+        routine = bn.Function(view, 0x140009000, "sub_140009000")
+        routine.total_bytes = size
+        view.add_function_object(routine)
+        builder = Builder()
+        setup = builder.stmt(
+            bn.HighLevelILOperation.HLIL_VAR_INIT, "int64_t var_10 = __security_cookie ^ &var_58", ["__security_cookie"]
+        )
+        check = builder.stmt(bn.HighLevelILOperation.HLIL_CALL, "sub_140009000(var_10 ^ &var_58)", ["sub_140009000"])
+        for token in check.tokens:
+            if token.text == "sub_140009000":
+                token.value = 0x140009000
+        function = bn.Function(view, 0x140001000, "caller")
+        function.platform = bn.Platform("windows-x86_64")
+        builder.finish([setup, check, builder.stmt(bn.HighLevelILOperation.HLIL_RET, "return 0")], function)
+        view.add_function_object(function)
+        collected = bn_adapter.statements_from_hlil(function.hlil)
+        assert collected.unnamed_targets == {"sub_140009000": {0x140009000}}
+        hidden = bn_adapter.analyze_function(function, HiderEngine()).analysis.hidden
+        assert hidden == expected, size
+
+
+def _cookie_check_after_unnamed_calls(count, check_size):
+    """A stripped PE function: the cookie setup, ``count`` calls to distinct small
+    ``sub_...`` functions, then the unnamed cookie check ``sub_140009000(var_10 ^ &var_58)``
+    into a function of ``check_size`` bytes."""
+    from hlil_builder import Builder
+
+    view = bn.BinaryView(b"\x00" * 16, filename="C:/samples/sample.exe")
+    view.view_type = "PE"
+    builder = Builder()
+
+    def call(text, name, address, size):
+        routine = bn.Function(view, address, name)
+        routine.total_bytes = size
+        view.add_function_object(routine)
+        node = builder.stmt(bn.HighLevelILOperation.HLIL_CALL, text, [name])
+        for token in node.tokens:
+            if token.text == name:
+                token.value = address
+        return node
+
+    nodes = [
+        builder.stmt(bn.HighLevelILOperation.HLIL_VAR_INIT, "int64_t var_10 = __security_cookie ^ &var_58", ["__security_cookie"])
+    ]
+    for number in range(count):
+        address = 0x140100000 + 0x100 * number
+        nodes.append(call("sub_%x()" % address, "sub_%x" % address, address, 0x20))
+    nodes.append(call("sub_140009000(var_10 ^ &var_58)", "sub_140009000", 0x140009000, check_size))
+    nodes.append(builder.stmt(bn.HighLevelILOperation.HLIL_RET, "return 0"))
+    function = bn.Function(view, 0x140001000, "caller")
+    function.platform = bn.Platform("windows-x86_64")
+    builder.finish(nodes, function)
+    view.add_function_object(function)
+    return function
+
+
+def test_unnamed_check_after_many_unnamed_calls_is_still_hidden():
+    """More distinct ``sub_`` callees than are measured never stop the cookie check being hidden."""
+    count = bn_adapter.MAX_CODE_TARGETS + 6
+    function = _cookie_check_after_unnamed_calls(count, 0x20)
+    collected = bn_adapter.statements_from_hlil(function.hlil)
+    assert len(collected.unnamed_targets) == bn_adapter.MAX_CODE_TARGETS
+    assert collected.unmeasured_targets == frozenset() and not collected.too_many_targets
+    result = bn_adapter.analyze_function(function, HiderEngine())
+    assert result.analysis.hidden == {0, count + 1} and not result.analysis.skipped
+    # within the bound a large unnamed check target is still measured and kept visible
+    function = _cookie_check_after_unnamed_calls(3, 0x10000)
+    assert bn_adapter.analyze_function(function, HiderEngine()).analysis.hidden == frozenset()
+
+
+def test_unnamed_callees_do_not_use_up_the_runtime_name_bounds():
+    limit = bn_adapter.MAX_RUNTIME_ROUTINE_BYTES
+    targets = [0x140100000 + 0x100 * number for number in range(2 * bn_adapter.MAX_CODE_ADDRESSES)]
+    calls = [("sub_%x" % target, target) for target in targets]
+    for chkstk_size, hidden in ((limit + 1, False), (0x20, True)):
+        sizes = {target: 0x20 for target in targets}
+        sizes[0x140900000] = chkstk_size
+        view, function = _caller_of_targets(calls + [("__chkstk", 0x140900000)], sizes)
+        collected = bn_adapter.statements_from_hlil(function.hlil)
+        assert collected.code_targets == {"__chkstk": {0x140900000}} and collected.unmeasured_targets == frozenset()
+        assert (len(calls) + 1 in bn_adapter.analyze_function(function, HiderEngine()).analysis.hidden) is hidden
+
+
+def test_unnamed_targets_past_the_lookup_bound_stay_trusted(monkeypatch):
+    view, function = _caller_of_targets([("sub_140100000", 0x140100000)], {0x140100000: 0x10000})
+    many = {"sub_%x" % number: {0x140100000} for number in range(bn_adapter.MAX_CODE_ADDRESSES + 1)}
+    distrusted = bn_adapter.distrusted_routines(function.hlil, {}, (), many)
+    assert len(distrusted) == bn_adapter.MAX_CODE_ADDRESSES, "every measured one is large; the rest are not looked up"
+    assert "sub_%x" % bn_adapter.MAX_CODE_ADDRESSES not in distrusted
+    # one default name with more targets than its address budget keeps the targets it has
+    monkeypatch.setattr(bn_adapter, "MAX_CODE_ADDRESSES", 2)
+    targets = bn_adapter.CodeTargets()
+    for address in (1, 2, 3):
+        targets.add("sub_401000", address)
+    assert targets.unnamed == {"sub_401000": {1, 2}} and targets.unmeasured == set()

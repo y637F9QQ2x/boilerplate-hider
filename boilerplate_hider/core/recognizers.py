@@ -212,14 +212,15 @@ def _pure_call(
     return all(side_effect_free(argument) for argument in call.args)
 
 
-def _unnamed_call(shape: Shape, max_args: Optional[int] = None) -> Optional[str]:
+def _unnamed_call(shape: Shape, max_args: Optional[int] = None, distrusted: FrozenSet[str] = frozenset()) -> Optional[str]:
     """Name of the callee if the statement is ``sub_XXXX(<side-effect-free args>)``
-    (with at most ``max_args`` arguments when given)."""
+    (with at most ``max_args`` arguments when given).  A callee named in
+    ``distrusted`` (see :class:`~.context.FunctionContext`) never counts."""
     call = _statement_call(shape, False, False)
     if call is None or (max_args is not None and len(call.args) > max_args):
         return None
     name = callee_name(call)
-    if not is_default_name(name) or not all(side_effect_free(argument) for argument in call.args):
+    if not is_default_name(name) or name in distrusted or not all(side_effect_free(argument) for argument in call.args):
         return None
     return name
 
@@ -244,24 +245,162 @@ def _with_terminators(ctx: FunctionContext, calls: Set[int]) -> Set[int]:
     return path
 
 
-def _comparison(shape: Shape, leaf: Leaf, ops: FrozenSet[str]) -> bool:
-    """Is the ``if`` condition a comparison of canary/cookie values only?
+#: Structural kinds of a canary/cookie value (see :func:`value_kind`): the live
+#: value (``("live",)``), a copy of the value loaded at one position
+#: (``("copy", position)``), the difference of a copy and another canary value
+#: (``("diff",)``), a constant (``("const", value)``), a frame address, and a
+#: copy tested against zero (``("truth", result)``; a canary or cookie value
+#: is never zero, so the test always has that result).
+ValueKind = Tuple[object, ...]
+Kinds = Dict[str, ValueKind]
+LIVE: ValueKind = ("live",)
+DIFF: ValueKind = ("diff",)
+FRAME: ValueKind = ("frame",)
+MAX_VALUE_DEPTH = 128  # deeper value expressions are never taken as a canary/cookie check
 
-    Every leaf must be a canary/cookie value (``guard``/``cookie``), a copy of
-    one (``taint``), a frame address or a constant, and at least one copy of
-    a saved value must take part (a check compares the saved value with the
-    live one).
+
+def _distinct_values(left: ValueKind, right: ValueKind) -> bool:
+    """Two canary/cookie values that can differ: a copy and the live value, or
+    copies of two different loads (never a value with itself)."""
+    values = ("live", "copy")
+    return left[0] in values and right[0] in values and left != right and "copy" in (left[0], right[0])
+
+
+def _combine(op: str, left: ValueKind, right: ValueKind) -> Optional[ValueKind]:
+    if op in ("==", "!="):
+        # a check: two values that can differ, or a difference against zero
+        if _distinct_values(left, right):
+            return DIFF
+        if (left == DIFF and right == ("const", 0)) or (right == DIFF and left == ("const", 0)):
+            return DIFF
+        if (left[0] == "copy" and right == ("const", 0)) or (right[0] == "copy" and left == ("const", 0)):
+            return ("truth", op == "!=")
+        return None
+    if _distinct_values(left, right):
+        return DIFF  # copy ^ live, copy - live, copy ^ copy of another load
+    if left == FRAME and right[0] in ("live", "copy"):
+        return right  # cookie ^ frame address (MSVC) still holds the cookie value
+    if right == FRAME and left[0] in ("live", "copy"):
+        return left
+    return None  # guard ^ constant, copy - copy of the same load, ...
+
+
+def value_kind(node: Optional[Node], leaf: Leaf, kinds: Kinds, ops: FrozenSet[str]) -> Optional[ValueKind]:
+    """What canary/cookie value ``node`` holds (a :data:`ValueKind`), or ``None``.
+
+    ``leaf`` classifies the leaves as :func:`classify` does (``taint`` names are
+    looked up in ``kinds``); ``ops`` are the binary operators allowed.  Casts
+    and zero/sign extensions keep the value.  Unlike :func:`classify` the result
+    follows the structure, so ``copy == 0`` or ``guard ^ 1`` is not a check.
+    """
+    # iterative post-order walk: (node, depth, expanded)
+    stack: List[Tuple[Node, int, bool]] = []
+    results: List[Optional[ValueKind]] = []
+    if node is None:
+        return None
+    stack.append((node, 0, False))
+    while stack:
+        current, depth, expanded = stack.pop()
+        if expanded:
+            right = results.pop()
+            left = results.pop()
+            combined = None if left is None or right is None else _combine(current.op, left, right)  # type: ignore[attr-defined]
+            results.append(combined)
+            continue
+        if depth > MAX_VALUE_DEPTH:
+            return None
+        category = leaf(current)
+        if category is not None:
+            if category in ("guard", "cookie"):
+                results.append(LIVE)
+            elif category == "taint":
+                results.append(kinds.get(current.text) if type(current) is Name else None)  # type: ignore[attr-defined]
+            elif category == "const":
+                results.append(("const", current.value if type(current) is Num else None))  # type: ignore[attr-defined]
+            elif category == "frame":
+                results.append(FRAME)
+            else:
+                results.append(None)
+            continue
+        kind = type(current)
+        if kind is Cast:
+            stack.append((current.operand, depth + 1, False))  # type: ignore[attr-defined]
+        elif kind is BnOp and len(current.args) == 1 and current.name.split(".")[0] in ("zx", "sx", "low"):  # type: ignore[attr-defined]
+            stack.append((current.args[0], depth + 1, False))  # type: ignore[attr-defined]
+        elif kind is Binary and current.op in ops:  # type: ignore[attr-defined]
+            stack.append((current, depth, True))
+            stack.append((current.right, depth + 1, False))  # type: ignore[attr-defined]
+            stack.append((current.left, depth + 1, False))  # type: ignore[attr-defined]
+        else:
+            results.append(None)
+    return results[-1] if len(results) == 1 else None
+
+
+def defined_kind(value: Optional[ValueKind], position: int) -> Optional[ValueKind]:
+    """Kind of a variable assigned a value of kind ``value`` at ``position``:
+    the live value becomes a copy of the load at ``position``."""
+    if value == LIVE:
+        return ("copy", position)
+    if value is not None and value[0] in ("copy", "diff"):
+        return value
+    return None
+
+
+CHECK = "check"  # a condition that compares canary/cookie values that can differ
+
+
+def _comparison(shape: Shape, leaf: Leaf, ops: FrozenSet[str], kinds: Kinds) -> Optional[object]:
+    """What the ``if`` condition is, for canary/cookie checks.
+
+    :data:`CHECK` when it relates a saved copy with a value that can differ
+    from it (the live value or a later load), or tests the difference of such
+    values (``rdx_1 = var_10 - *(fsbase + 0x28); if (rdx_1 != 0)``).  ``True``
+    or ``False`` when it only tests a copy against zero (``if (rax)``,
+    ``if (rax == 0)``): a canary is never zero, so the result is fixed, and the
+    condition may only be hidden where that result is the one the listing
+    shows (see :func:`_check_predicates`).  ``None`` otherwise.  ``kinds``
+    gives the :data:`ValueKind` of the copies (see :func:`value_kind`).
     """
     cond = shape.expr
     if cond is None:
-        return False
+        return None
     top = strip_value_casts(cond)
+    negated = False
     while type(top) is Unary and top.op == "!":  # type: ignore[attr-defined]
         top = strip_value_casts(top.operand)  # type: ignore[attr-defined]
+        negated = not negated
     if not (type(top) is Name or (type(top) is Binary and top.op in ("==", "!="))):  # type: ignore[attr-defined]
-        return False
-    categories = classify(cond, leaf, ops | {"==", "!="}, frozenset({"!"}))
-    return categories is not None and "taint" in categories
+        return None
+    if classify(cond, leaf, ops | {"==", "!="}, frozenset({"!"})) is None:
+        return None
+    kind = value_kind(top, leaf, kinds, ops | {"==", "!="})
+    if kind == DIFF:
+        return CHECK
+    if kind is not None and kind[0] == "copy" and type(top) is Name:
+        kind = ("truth", True)  # if (rax): a copy is never zero
+    if kind is not None and kind[0] == "truth":
+        return bool(kind[1]) != negated
+    return None
+
+
+def _check_predicates(verdict: Callable[[int], Optional[object]]) -> Tuple[Callable[[int], bool], Callable[[int], bool]]:
+    """``(ok, bad)`` predicates from a :func:`_comparison` verdict per ``if``.
+
+    ``ok`` accepts a condition whose true side is the normal path
+    (``if (ok) return r;  F``), ``bad`` one whose true side is the failure
+    (``if (bad) { F }``).  A real check counts on both sides; a fixed test
+    only on the side it always takes, so hiding it never hides code that runs.
+    """
+
+    def ok(position: int) -> bool:
+        result = verdict(position)
+        return result == CHECK or result is True
+
+    def bad(position: int) -> bool:
+        result = verdict(position)
+        return result == CHECK or result is False
+
+    return ok, bad
 
 
 def _accepted_ifs(ctx: FunctionContext, members: Set[int], accepts: Callable[[int], bool]) -> Set[int]:
@@ -282,7 +421,9 @@ def _accepted_ifs(ctx: FunctionContext, members: Set[int], accepts: Callable[[in
     return found
 
 
-def _reached_by_check(ctx: FunctionContext, calls: Set[int], failure: Set[int], accepts: Callable[[int], bool]) -> Set[int]:
+def _reached_by_check(
+    ctx: FunctionContext, calls: Set[int], failure: Set[int], accepts: Callable[[int], bool], accepts_bad: Callable[[int], bool]
+) -> Set[int]:
     """The members of ``calls`` that a canary/cookie comparison leads to.
 
     ``failure`` is the whole candidate failure path (the calls, their
@@ -303,8 +444,8 @@ def _reached_by_check(ctx: FunctionContext, calls: Set[int], failure: Set[int], 
     """
     if not calls:
         return set()
-    guarded = _accepted_ifs(ctx, failure, accepts)
-    folded = ctx.guard_folds(accepts, failure)[0]
+    guarded = _accepted_ifs(ctx, failure, accepts_bad)
+    folded = ctx.guard_folds(accepts, failure, accepts_bad)[0]
     reached = guarded | folded
     for position in failure:
         shape = ctx.shape(position)
@@ -459,6 +600,7 @@ class MsvcGsRecognizer(Recognizer):
 
     def propose_detailed(self, ctx: FunctionContext) -> Tuple[List[Proposal], Set[int], Tuple[str, ...]]:
         tainted: Set[str] = set()
+        kinds: Kinds = {}  # the cookie value each copy holds (see value_kind)
 
         def leaf(node: Node) -> Optional[str]:
             kind = type(node)
@@ -488,22 +630,33 @@ class MsvcGsRecognizer(Recognizer):
         notes: List[str] = []
         # cookie copies at each if, limited to the names its condition reads
         # (the only ones accepts() can look up)
-        snapshots: Dict[int, FrozenSet[str]] = {}
+        snapshots: Dict[int, Tuple[Tuple[str, ValueKind], ...]] = {}
         for position in range(ctx.n):
             shape = ctx.shape(position)
             if shape.form == IF:
                 names = node_reads(shape.expr)
-                snapshots[position] = frozenset(name for name in names if name in tainted)
+                snapshots[position] = tuple((name, kinds[name]) for name in sorted(names) if name in tainted and name in kinds)
             dest = _plain_definition(ctx, position, shape, COOKIE_SYMBOLS)
             if dest is not None and shape.op in ("=", "^="):
                 categories = classify(shape.expr, leaf, self._XOR_OPS)
                 if categories is not None and shape.op == "^=" and dest in tainted:
                     categories = categories | {"taint"}  # x ^= frame keeps a cookie value a cookie value
                 if categories is not None and categories & {"cookie", "taint"}:
+                    value = value_kind(shape.expr, leaf, kinds, self._XOR_OPS)
+                    if shape.op == "^=":
+                        previous = kinds.get(dest) if dest in tainted else None
+                        value = None if previous is None or value is None else _combine("^", previous, value)
                     setups.add(position)
                     tainted.add(dest)
+                    result = defined_kind(value, position)
+                    if result is None:
+                        kinds.pop(dest, None)
+                    else:
+                        kinds[dest] = result
                     continue
             tainted.difference_update(shape.writes)  # redefined by other code: no longer a cookie value
+            for name in shape.writes:
+                kinds.pop(name, None)
             if _pure_call(shape, GS_CHECK_SYMBOLS | GS_EPILOG_SYMBOLS, allow_result=True, distrusted=ctx.distrusted):
                 checks.add(position)
             elif _pure_call(shape, GS_FAILURE_SYMBOLS, allow_result=False):
@@ -513,7 +666,7 @@ class MsvcGsRecognizer(Recognizer):
             elif self._fastfail(shape):
                 guarded.add(position)
             else:
-                unnamed = _unnamed_call(shape)
+                unnamed = _unnamed_call(shape, distrusted=ctx.distrusted)
                 if unnamed is not None and self._cookie_argument(shape, leaf):
                     checks.add(position)
                     _note(
@@ -522,11 +675,14 @@ class MsvcGsRecognizer(Recognizer):
                         "__security_check_cookie; renaming it makes the match explicit." % unnamed,
                     )
 
-        def accepts(position: int) -> bool:
+        def verdict(position: int) -> Optional[object]:
             # the cookie copies as they were when the program reaches this if
-            nonlocal tainted
-            tainted = set(snapshots.get(position, frozenset()))
-            return _comparison(ctx.shape(position), leaf, self._XOR_OPS)
+            nonlocal tainted, kinds
+            kinds = dict(snapshots.get(position, ()))
+            tainted = set(kinds)
+            return _comparison(ctx.shape(position), leaf, self._XOR_OPS, kinds)
+
+        accepts, accepts_bad = _check_predicates(verdict)
 
         # A check call followed by a trap is the failure side of an inline check.
         check_stops = {ctx.following_noret(position) for position in checks} - {-1}
@@ -534,15 +690,15 @@ class MsvcGsRecognizer(Recognizer):
         # __report_gsfailure counts only where a cookie comparison leads to it
         candidate = _with_terminators(ctx, failures)
         candidate |= ctx.failure_labels(candidate)
-        failures = _reached_by_check(ctx, failures, candidate | others, accepts)
+        failures = _reached_by_check(ctx, failures, candidate | others, accepts, accepts_bad)
         path = _with_terminators(ctx, failures)
         failing = path | others
         path |= ctx.failure_labels(path)
         # an if around the failure is hidden only when it compares the cookie
-        path |= _accepted_ifs(ctx, path, accepts)
+        path |= _accepted_ifs(ctx, path, accepts_bad)
         path -= _unguarded_gotos(ctx, path)
-        path |= _accepted_ifs(ctx, failing, accepts) - checks
-        folded, unwrap = ctx.guard_folds(accepts, failing | path)
+        path |= _accepted_ifs(ctx, failing, accepts_bad) - checks
+        folded, unwrap = ctx.guard_folds(accepts, failing | path, accepts_bad)
         checks |= check_stops
         path |= folded - checks
         core = setups | checks | path
@@ -612,7 +768,7 @@ class GccStackProtectorRecognizer(Recognizer):
         # sits exactly where __stack_chk_fail would (a stripped static binary).
         unnamed: Dict[int, str] = {}
         for position in range(ctx.n):
-            name = _unnamed_call(ctx.shape(position), max_args=0)
+            name = _unnamed_call(ctx.shape(position), max_args=0, distrusted=ctx.distrusted)
             if name is not None and ctx.following_noret(position) >= 0:
                 unnamed[position] = name
         if unnamed:
@@ -631,6 +787,7 @@ class GccStackProtectorRecognizer(Recognizer):
         canary comparison leads to any of them (with ``failures`` empty only
         the canary loads are proposed)."""
         tainted: Set[str] = set()
+        kinds: Kinds = {}  # the canary value each copy holds (see value_kind)
         # Variables assigned the bare guard symbol: depending on the platform
         # that is the canary or the address of the canary (MinGW .refptr,
         # Mach-O and ELF GOT slots), so a load through them is a canary read.
@@ -708,7 +865,9 @@ class GccStackProtectorRecognizer(Recognizer):
         loads: Set[int] = set()
         # canary state at each if, limited to the names its condition reads
         # (the only ones leaf() and base_key() can look up)
-        snapshots: Dict[int, Tuple[FrozenSet[str], FrozenSet[str], Tuple[Tuple[str, str], ...]]] = {}
+        snapshots: Dict[
+            int, Tuple[FrozenSet[str], FrozenSet[str], Tuple[Tuple[str, str], ...], Tuple[Tuple[str, ValueKind], ...]]
+        ] = {}
         for position in range(ctx.n):
             shape = ctx.shape(position)
             if shape.form == IF:
@@ -717,6 +876,7 @@ class GccStackProtectorRecognizer(Recognizer):
                     frozenset(name for name in names if name in tainted),
                     frozenset(name for name in names if name in maybe_address),
                     tuple((name, bases[name]) for name in sorted(names) if name in bases),
+                    tuple((name, kinds[name]) for name in sorted(names) if name in tainted and name in kinds),
                 )
             dest = _plain_definition(ctx, position, shape, STACK_GUARD_SYMBOLS)
             if dest is not None and shape.op == "=":
@@ -724,9 +884,15 @@ class GccStackProtectorRecognizer(Recognizer):
                     loads.add(position)
                     bases[dest] = "tpidr_el0"
                     tainted.discard(dest)
+                    kinds.pop(dest, None)
                     continue
                 categories = classify(shape.expr, leaf, self._CANARY_OPS, frozenset({"!"}))
                 if categories is not None and categories & {"guard", "taint"}:
+                    result = defined_kind(value_kind(shape.expr, leaf, kinds, self._CANARY_OPS), position)
+                    if result is None:
+                        kinds.pop(dest, None)
+                    else:
+                        kinds[dest] = result
                     loads.add(position)
                     tainted.add(dest)
                     maybe_address.discard(dest)
@@ -746,20 +912,23 @@ class GccStackProtectorRecognizer(Recognizer):
             maybe_address.difference_update(shape.writes)
             for name in shape.writes:
                 bases.pop(name, None)
+                kinds.pop(name, None)
 
-        def accepts(position: int) -> bool:
+        def verdict(position: int) -> Optional[object]:
             # the canary copies as they were when the program reaches this if
-            nonlocal tainted, maybe_address, bases
-            taint, addresses, base_items = snapshots.get(position, (frozenset(), frozenset(), ()))
-            tainted, maybe_address, bases = set(taint), set(addresses), dict(base_items)
-            return _comparison(ctx.shape(position), leaf, self._CANARY_OPS)
+            nonlocal tainted, maybe_address, bases, kinds
+            taint, addresses, base_items, kind_items = snapshots.get(position, (frozenset(), frozenset(), (), ()))
+            tainted, maybe_address, bases, kinds = set(taint), set(addresses), dict(base_items), dict(kind_items)
+            return _comparison(ctx.shape(position), leaf, self._CANARY_OPS, kinds)
+
+        accepts, accepts_bad = _check_predicates(verdict)
 
         failure = _with_terminators(ctx, failures)
         failure |= ctx.failure_labels(failure)
         notes: List[str] = []
         # a failure call (named or not) counts only where a canary comparison
         # leads to it; any other condition before it is the program's own
-        confirmed = _reached_by_check(ctx, failures, failure, accepts)
+        confirmed = _reached_by_check(ctx, failures, failure, accepts, accepts_bad)
         if failures and not confirmed:
             return None
         for position in sorted(confirmed):
@@ -772,9 +941,9 @@ class GccStackProtectorRecognizer(Recognizer):
         failure = _with_terminators(ctx, confirmed)
         failure |= ctx.failure_labels(failure)
         # an if around the failure is hidden only when it compares the canary
-        path = failure | _accepted_ifs(ctx, failure, accepts)
+        path = failure | _accepted_ifs(ctx, failure, accepts_bad)
         path -= _unguarded_gotos(ctx, path)
-        folded, unwrap = ctx.guard_folds(accepts, path)
+        folded, unwrap = ctx.guard_folds(accepts, path, accepts_bad)
         path |= folded
         # a failure tail call (``return __stack_chk_fail() __tailcall``) is
         # control flow: it is hidden only together with the check guarding it

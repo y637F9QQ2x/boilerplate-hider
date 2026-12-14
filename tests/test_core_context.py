@@ -216,3 +216,47 @@ def test_enforce_handles_malformed_depths():
     assert context.enforce({0}) == frozenset(), "a() has nested statements that stay visible"
     assert context.enforce({1}) == {1}
     assert context.enforce({0, 1, 2}) == {0, 1, 2}
+
+
+_HASH_ORDER_SCRIPT = r"""
+import sys
+sys.path[:0] = [sys.argv[1], sys.argv[2]]
+from conftest_rows import ROWS
+from boilerplate_hider.core.context import FunctionContext
+from boilerplate_hider.core.models import Statement
+stmts = [Statement(i, text, kind, [], depth) for i, (depth, kind, text) in enumerate(ROWS)]
+print(sorted(FunctionContext(stmts).enforce_detailed(set(range(8)))[0]))
+"""
+
+_HASH_ORDER_ROWS = [
+    (0, "HLIL_IF", "if (c)"),
+    (1, "HLIL_ASSIGN", "x = 1"),
+    (1, "HLIL_ASSIGN", "e = 2"),
+    (0, "else", "else"),
+    (1, "HLIL_ASSIGN", "f = 3"),
+    (0, "HLIL_ASSIGN", "q3 = x"),
+    (0, "HLIL_ASSIGN", "q2 = q3"),
+    (0, "HLIL_ASSIGN", "q = q2"),
+    (0, "HLIL_CALL", "use(f, q)"),
+    (0, "HLIL_RET", "return 0"),
+]
+
+
+def test_enforce_does_not_depend_on_string_hash_order(tmp_path):
+    """The kept set is the same in every process (Binary Ninja randomises string hashes)."""
+    import os
+    import pathlib
+    import subprocess
+    import sys
+
+    (tmp_path / "conftest_rows.py").write_text("ROWS = %r\n" % (_HASH_ORDER_ROWS,), encoding="utf-8")
+    root = str(pathlib.Path(__file__).resolve().parents[1])
+    outputs = set()
+    for seed in range(10):
+        env = dict(os.environ, PYTHONHASHSEED=str(seed))
+        result = subprocess.run(
+            [sys.executable, "-c", _HASH_ORDER_SCRIPT, root, str(tmp_path)],
+            env=env, capture_output=True, text=True, timeout=60, check=True,
+        )
+        outputs.add(result.stdout.strip())
+    assert len(outputs) == 1, outputs

@@ -507,3 +507,17 @@ def test_prune_graph_scales_with_the_graph():
     assert time.monotonic() - started < 30
     assert len(removed) == 2 * 1333, "every pass-through and every leaf goes"
     assert all(len(targets) == 1 and targets[0][1] == kinds.UnconditionalBranch for node, targets in edges.items() if node not in removed and targets)
+
+
+def test_an_address_taken_by_a_long_statement_keeps_its_definition():
+    """BN's vars_read leaves out ``&var`` operands; they still depend on the variable."""
+    hlil, long_call = _long_call_function()
+    long_call.variables_read = [bn.Variable("x")]
+    long_call.variables_written = []
+    assert analyze_hlil(hlil, HiderEngine()).analysis.hidden == {0, 1, 3}
+    long_call.variables_address_taken = [bn.Variable("rax_1"), bn.Variable("x")]
+    statement = statements_from_hlil(hlil).statements[2]
+    assert sorted(statement.reads) == ["rax_1", "x"]
+    assert analyze_hlil(hlil, HiderEngine()).analysis.hidden == {3}, "the cookie copy whose address is taken stays"
+    long_call.variables_address_taken = [bn.Variable("v%d" % number) for number in range(bn_adapter.MAX_REFS)]
+    assert statements_from_hlil(hlil).statements[2].reads is None, "too many names: unknown, so everything stays"

@@ -427,6 +427,16 @@ def _plain(text: str) -> str:
     return " ".join(text.split()).replace("|", "\\|")
 
 
+def _note(text: str) -> str:
+    """A hint on one line.  Hints embed callee names from the binary, so every
+    character that could start a link, an autolink, HTML or code is
+    backslash-escaped (``_`` and ``*`` are left alone: emphasis cannot link)."""
+    flat = " ".join(text.split())
+    for ch in "\\`[]<>|":  # the backslash first
+        flat = flat.replace(ch, "\\" + ch)
+    return flat
+
+
 def _escape(text: str) -> str:
     """Text from the binary (function and file names, errors naming them) on one line, with
     every Markdown character that could start a link, HTML, emphasis or code backslash-escaped."""
@@ -523,7 +533,7 @@ def render_function_markdown(report: FunctionReport, title: str = "") -> str:
         lines.append("")
     if report.notes:
         lines.extend(["## Hints", ""])
-        lines.extend("- " + _plain(note) for note in report.notes)
+        lines.extend("- " + _note(note) for note in report.notes)
         lines.append("")
     if not hidden and not kept:
         lines.extend(["No boilerplate recognised.", "", NOTHING_FOUND_HINT, ""])
@@ -584,7 +594,7 @@ def render_scan_markdown(report: ScanReport, title: str = "", max_rows: int = 50
     if report.truncated:
         lines.extend(["The scan was stopped early; the numbers cover the functions listed only.", ""])
     for note in report.notes:
-        lines.append("- " + _plain(note))
+        lines.append("- " + _note(note))
     if report.notes:
         lines.append("")
     if totals["hidden_per_pattern"]:
@@ -617,7 +627,7 @@ def render_scan_markdown(report: ScanReport, title: str = "", max_rows: int = 50
     if hints:
         lines.extend(["## Hints", ""])
         for function, note in hints[:rows]:
-            lines.append("- %s: %s" % (_function_cell(function.name, function.address), _plain(note)))
+            lines.append("- %s: %s" % (_function_cell(function.name, function.address), _note(note)))
         if len(hints) > rows:
             lines.append("- %d more" % (len(hints) - rows))
         lines.append("")

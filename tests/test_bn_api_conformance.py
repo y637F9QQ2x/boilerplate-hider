@@ -131,6 +131,7 @@ USED_API = [
     ("types.py", "Type", "void", []),
     ("highlevelil.py", "HighLevelILInstruction", "vars_read", None),
     ("highlevelil.py", "HighLevelILInstruction", "vars_written", None),
+    ("highlevelil.py", "HighLevelILInstruction", "vars_address_taken", None),
     ("highlevelil.py", "HighLevelILBasicBlock", "il_function", None),
     ("architecture.py", "InstructionTextToken", "width", None),
     ("function.py", "DisassemblyTextLine", "__init__", ["tokens", "address", "il_instr"]),

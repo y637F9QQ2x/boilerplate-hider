@@ -722,7 +722,9 @@ class FunctionContext:
                     found.update(self.gotos_to(name))
         return found
 
-    def guard_folds(self, accepts: Callable[[int], bool], failure: Set[int]) -> Tuple[Set[int], Set[int]]:
+    def guard_folds(
+        self, accepts: Callable[[int], bool], failure: Set[int], accepts_bad: Optional[Callable[[int], bool]] = None
+    ) -> Tuple[Set[int], Set[int]]:
         """Canary-check ``if`` statements that can be folded away.
 
         ``accepts(position)`` says whether an ``if``'s condition only compares the
@@ -734,6 +736,9 @@ class FunctionContext:
         * ``if (ok) { <real code> } else { F }``
         * ``if (bad) { F } else { <real code> }``
 
+        ``accepts_bad`` (default: ``accepts``) decides the last shape, whose
+        condition is true on the failure side; ``accepts`` decides the others.
+
         Returns ``(hidden, unwrapped)``: the header, ``else`` and ``F``
         statements to hide, and the statements whose nested branch stays
         visible one level up (the ``if`` itself, or its ``else``).
@@ -744,7 +749,11 @@ class FunctionContext:
         self._charge(self.n)
         for position in range(self.n):
             shape = self.shape(position)
-            if shape.form != IF or not side_effect_free(shape.expr) or not accepts(position):
+            if shape.form != IF or not side_effect_free(shape.expr):
+                continue
+            ok_side = accepts(position)
+            bad_side = ok_side if accepts_bad is None else accepts_bad(position)
+            if not (ok_side or bad_side):
                 continue
             body = self.nested(position)
             if not body:
@@ -753,7 +762,7 @@ class FunctionContext:
             body_failure = all(in_failure[child] for child in self._kids(position))
             other = self.else_of(position)
             if other < 0:
-                if body_failure or self.falls_through(position):
+                if not ok_side or body_failure or self.falls_through(position):
                     continue
                 run = self.following_run(position)
                 if run and all(member in failure for member in run) and self.ends_in(run, failure):
@@ -765,11 +774,11 @@ class FunctionContext:
             if not other_body:
                 continue
             other_failure = all(in_failure[child] for child in self._kids(other))
-            if other_failure and not body_failure and self.ends_in(self.children(other), failure):
+            if ok_side and other_failure and not body_failure and self.ends_in(self.children(other), failure):
                 hidden.update((position, other))
                 hidden.update(other_body)
                 unwrapped.add(position)
-            elif body_failure and not other_failure and self.ends_in(self.children(position), failure):
+            elif bad_side and body_failure and not other_failure and self.ends_in(self.children(position), failure):
                 hidden.update((position, other))
                 hidden.update(body)
                 unwrapped.add(other)
@@ -889,7 +898,7 @@ class FunctionContext:
                         if self.writes(member):
                             reveal(member, REASON_OPAQUE)
             else:
-                for name in reads:
+                for name in sorted(reads):  # a fixed order: the result must not depend on string hashing
                     if name not in done_reads:
                         done_reads.add(name)
                         for member in decls.get(name, ()):
@@ -900,7 +909,7 @@ class FunctionContext:
                         # a copy: revealing a member removes it from candidates
                         for member in list(candidates) if reached is None else sorted(reached):
                             reveal(member, REASON_VALUE_READ)
-            for name in shape.writes:
+            for name in sorted(shape.writes):
                 if name not in done_writes:
                     done_writes.add(name)
                     for member in decls.get(name, ()):

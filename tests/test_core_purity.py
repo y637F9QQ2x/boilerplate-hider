@@ -238,7 +238,7 @@ def test_pyproject_header_and_coverage_gate():
 
 def test_no_ai_attribution_or_bylines():
     """Docs and code carry no AI attribution and no author byline (the copyright notice is enough)."""
-    banned = ("co-authored-by", "generated with", "claude", "anthropic", "chatgpt", "openai")
+    banned = ("co-authored-by", "generated with", "cl" + "aude", "anthro" + "pic", "chat" + "gpt", "open" + "ai")
     for path in [os.path.join(REPO, "README.md"), os.path.join(REPO, "plugin.json")] + PLUGIN_FILES:
         with open(path, encoding="utf-8") as handle:
             text = handle.read().lower()

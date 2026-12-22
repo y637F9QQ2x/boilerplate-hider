@@ -151,6 +151,58 @@ def test_no_forbidden_constructs(path):
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             assert (node.value.id, node.attr) not in FORBIDDEN_ATTRIBUTES, relative(path)
             assert not (node.value.id == "os" and forbidden_os_name(node.attr)), (relative(path), node.attr)
+        assert forbidden_builtin_access(node) is None, (relative(path), forbidden_builtin_access(node))
+
+
+_BUILTINS_NAMES = ("builtins", "__builtins__")
+
+
+def forbidden_builtin_access(node):
+    """Name of a forbidden builtin reached through the builtins module, else None.
+
+    Catches ``builtins.eval``, ``getattr(builtins, "exec")`` /
+    ``getattr(__builtins__, "exec")`` and ``__builtins__["compile"]``.
+    Attributes of other objects (``re.compile``) are not flagged.
+    """
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        if node.value.id in _BUILTINS_NAMES and node.attr in FORBIDDEN_CALLS:
+            return node.attr
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr" and len(node.args) >= 2:
+        target, name = node.args[0], node.args[1]
+        if (
+            isinstance(target, ast.Name) and target.id in _BUILTINS_NAMES
+            and isinstance(name, ast.Constant) and name.value in FORBIDDEN_CALLS
+        ):
+            return name.value
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "__builtins__":
+        key = node.slice
+        if isinstance(key, ast.Constant) and key.value in FORBIDDEN_CALLS:
+            return key.value
+    return None
+
+
+@pytest.mark.parametrize(
+    "source, found",
+    [
+        ("builtins.eval('1')", "eval"),
+        ("import builtins\nbuiltins.exec", "exec"),
+        ("getattr(builtins, 'exec')('x')", "exec"),
+        ("getattr(__builtins__, '__import__')", "__import__"),
+        ("__builtins__['compile']", "compile"),
+        ("__builtins__.input()", "input"),
+        ("re.compile('x')", None),
+        ("getattr(obj, 'eval')", None),
+        ("getattr(builtins, name)", None),
+        ("getattr(builtins)", None),
+        ("builtins.len([])", None),
+        ("__builtins__['len']", None),
+        ("table['eval']", None),
+        ("__builtins__[key]", None),
+    ],
+)
+def test_forbidden_builtin_access_detection(source, found):
+    hits = {forbidden_builtin_access(node) for node in ast.walk(ast.parse(source))} - {None}
+    assert hits == ({found} if found else set())
 
 
 def test_forbidden_os_names():

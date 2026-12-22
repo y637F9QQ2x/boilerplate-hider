@@ -117,6 +117,37 @@ def test_detailed_analysis():
     assert MatchResult([1], "MSVC_GS", "declaration", False) in analysis.matches
 
 
+def test_counts_attribute_a_shared_statement_once():
+    """Two patterns claiming one statement: counts() follows roles() (first claim wins)."""
+    analysis = Analysis(
+        5,
+        frozenset({0, 1, 2}),
+        (
+            MatchResult([0, 1], "MSVC_GS", "declaration", True),
+            MatchResult([1, 2], "CHKSTK", "probe call", True),
+            MatchResult([3], "CFG", "dispatch call", False),
+        ),
+        BUILTIN_PATTERNS,
+    )
+    assert analysis.roles() == {0: ("MSVC_GS", "declaration"), 1: ("MSVC_GS", "declaration"), 2: ("CHKSTK", "probe call")}
+    assert analysis.counts() == {"CHKSTK": 1, "MSVC_GS": 2}
+    assert sum(analysis.counts().values()) == len(analysis.roles()) == 3
+    # a pattern whose every claim was taken by an earlier one is omitted
+    shadowed = Analysis(2, frozenset({0}), (MatchResult([0], "A", "x", True), MatchResult([0], "B", "y", True)), ("A", "B"))
+    assert shadowed.counts() == {"A": 1}
+    assert Analysis(0, frozenset(), (), ()).counts() == {}
+
+
+@pytest.mark.parametrize("vector", vectors.ALL_VECTORS, ids=lambda v: v.name)
+def test_counts_add_up_to_the_hidden_statements(vector):
+    """With every pattern enabled the per-pattern counts sum to the hidden statement count."""
+    engine = HiderEngine()
+    for name in engine.names:
+        engine.enable(name)
+    analysis = engine.analyze_detailed(statements(vector.rows), vector.function_name)
+    assert sum(analysis.counts().values()) == len(analysis.roles()) == len(analysis.hidden)
+
+
 def test_runtime_routines_are_skipped():
     vector = vectors.GS_RUNTIME_ROUTINE
     stmts = statements(vector.rows)

@@ -44,12 +44,16 @@ class Analysis:
     notes: Tuple[str, ...] = ()
 
     def counts(self) -> Dict[str, int]:
-        """Number of hidden statements per pattern (patterns with none omitted)."""
-        counts: Dict[str, Set[int]] = {}
-        for match in self.matches:
-            if match.hidden:
-                counts.setdefault(match.pattern_name, set()).update(match.stmt_indices)
-        return {pattern: len(indices) for pattern, indices in sorted(counts.items())}
+        """Number of hidden statements per pattern (patterns with none omitted).
+
+        A statement claimed by several patterns counts once, for the pattern
+        :meth:`roles` gives it (first claim wins), so the counts add up to the
+        number of distinct hidden statements the matches name.
+        """
+        counts: Dict[str, int] = {}
+        for pattern, _role in self.roles().values():
+            counts[pattern] = counts.get(pattern, 0) + 1
+        return dict(sorted(counts.items()))
 
     def roles(self) -> Dict[int, Tuple[str, str]]:
         """``index -> (pattern, role)`` for every hidden statement (first claim wins)."""

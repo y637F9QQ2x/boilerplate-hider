@@ -1043,7 +1043,10 @@ class ChkstkRecognizer(Recognizer):
             if _pure_call(ctx.shape(position), PROBE_SYMBOLS, allow_result=True, distrusted=ctx.distrusted)
         }
         guards = ctx.enclosing_ifs(probes)
-        declarations = ctx.related_declarations(guards) - guards - probes if guards else set()
+        # declarations of the guard's variables and of a probe's separately
+        # declared results (``int64_t rax`` ... ``rax = __chkstk()``); the
+        # consistency rules keep any declaration a visible statement still uses
+        declarations = ctx.related_declarations(probes | guards) - guards - probes if probes else set()
         return [("probe call", probes, True), ("probe check", guards, True), ("declaration", declarations, True)]
 
 

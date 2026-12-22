@@ -514,6 +514,36 @@ def test_probe_with_unpacked_results(rows, hidden):
     assert HiderEngine().analyze(statements(rows)) == hidden
 
 
+@pytest.mark.parametrize(
+    "rows, hidden",
+    [
+        # a stand-alone probe whose unused result lands in a separately declared variable
+        ([(0, "HLIL_VAR_DECLARE", "int64_t rax"), (0, "HLIL_ASSIGN", "rax = __chkstk()"), (0, "HLIL_CALL", "work()")], {0, 1}),
+        # unpacked results declared separately (clang MSVC objects)
+        (
+            [(0, "HLIL_VAR_DECLARE", "int64_t x0"), (0, "HLIL_VAR_DECLARE", "int64_t x15_1"),
+             (0, "HLIL_ASSIGN_UNPACK", "x0, x15_1 = __chkstk()"), (0, "HLIL_CALL", "work()")],
+            {0, 1, 2},
+        ),
+        # the result is used: the probe and its declaration stay
+        ([(0, "HLIL_VAR_DECLARE", "int64_t rax"), (0, "HLIL_ASSIGN", "rax = __chkstk()"), (0, "HLIL_CALL", "work(rax)")], set()),
+        # the variable is reused by real code later: the probe goes, the declaration stays
+        (
+            [(0, "HLIL_VAR_DECLARE", "int64_t rax"), (0, "HLIL_ASSIGN", "rax = __chkstk()"),
+             (0, "HLIL_ASSIGN", "rax = compute()"), (0, "HLIL_CALL", "work(rax)")],
+            {1},
+        ),
+        # a declaration unrelated to the probe is never proposed
+        ([(0, "HLIL_VAR_DECLARE", "int64_t other"), (0, "HLIL_CALL", "__chkstk()"), (0, "HLIL_CALL", "work()")], {1}),
+    ],
+)
+def test_probe_result_declarations(rows, hidden):
+    """A probe without a guard also takes the declarations of its unused results with it."""
+    assert HiderEngine(enabled=["CHKSTK"]).analyze(statements(rows)) == hidden
+    if hidden:
+        assert HiderEngine().analyze(statements(rows)) == hidden
+
+
 def test_canary_comparison_uses_the_copies_live_at_the_if():
     """A variable that only later holds the canary does not make an earlier if a canary check."""
     rows = [

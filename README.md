@@ -200,6 +200,11 @@ changed setting shows up at the next repaint after that; scroll or click into th
 view if it does not refresh by itself. If the running Binary Ninja has no
 render-layer API, the plugin logs a warning and the commands below still work.
 
+## Installation
+
+Install via the Extension Manager (Plugins > Manage Extensions), or clone this
+repository into the Binary Ninja user plugins folder.
+
 ## Commands
 
 All of them are under **Plugins > Boilerplate Hider** and run as background tasks.

@@ -419,3 +419,20 @@ def test_notes_naming_binary_symbols_cannot_inject_links_or_html():
     ):
         assert "[click](http" not in markdown and "<b>" not in markdown and "`x`" not in markdown
         assert r"\[click\](http://evil.example/x)\<b\>bold\</b\>\`x\`\|!__chkstk is a routine" in markdown
+
+
+def test_function_report_keeps_the_whole_statement_text():
+    from boilerplate_hider.core.engine import Analysis
+    from boilerplate_hider.core.models import MAX_STATEMENT_TEXT, MatchResult
+
+    text = "__chkstk(" + "a" * 100_000 + ")"
+    stmts = [Statement(0, text, "HLIL_CALL", ["__chkstk"], 0), Statement(1, "return 0", "HLIL_RET", [], 0)]
+    analysis = Analysis(2, frozenset({0}), (MatchResult([0], "CHKSTK", "probe call", True),), ("CHKSTK",))
+    report = function_report("f", 0x1000, stmts, analysis)
+    assert report.items[0].text == text, "the export does not change the statement"
+    scan = ScanReport("a.bin", ("CHKSTK",), (report,), False)
+    assert scan_from_json(scan_to_json(scan)).functions[0].items[0].text == text
+    longest = "x" * MAX_STATEMENT_TEXT
+    assert ReportItem(0, None, 0, "CHKSTK", "probe call", longest).text == longest
+    with pytest.raises(ParseError):
+        ReportItem(0, None, 0, "CHKSTK", "probe call", longest + "x")

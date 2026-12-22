@@ -29,7 +29,7 @@ listing.  It only ever *reveals* statements again:
 revealed (the ``REASON_*`` constants).
 
 The passes that could grow faster than the function (the reaching check, the
-runs after labels, the guard folds) charge a deterministic work budget of
+runs after labels, the guard folds, the empty-block scans) charge a deterministic work budget of
 ``WORK_BASE + WORK_PER_STATEMENT * n`` steps; when it is used up they raise
 :class:`~.errors.LimitExceeded` ("function is too complex to analyse").
 :meth:`FunctionContext.reset_work` starts a fresh budget for each analysis.
@@ -867,6 +867,17 @@ class FunctionContext:
                         if at < len(found) and found[at] == position:
                             del found[at]
 
+        def all_hidden(members: range) -> bool:
+            """Is every statement of ``members`` still hidden?  Charges the members it looks at."""
+            visited = 0
+            for member in members:
+                visited += 1
+                if member not in remaining:
+                    self._charge(visited)
+                    return False
+            self._charge(visited)
+            return True
+
         top_level = self._kids(-1)
         if all(position in remaining for position in top_level) and not any(p in unwrapped for p in top_level):
             for position in top_level:
@@ -886,7 +897,7 @@ class FunctionContext:
                 reveal(owner, REASON_NESTED)
             if end[position] > position + 1:
                 body = range(position + 1, end[position])
-                if all(member in remaining for member in body):
+                if all_hidden(body):
                     for member in body:
                         reveal(member, REASON_EMPTY_BLOCK)
             shape = self.shape(position)
@@ -935,8 +946,9 @@ class FunctionContext:
         changed = True
         while changed:
             changed = False
+            self._charge(1 + len(unwrapped))
             for position in sorted(unwrapped):
-                if position in remaining and all(member in remaining for member in range(position + 1, end[position])):
+                if position in remaining and all_hidden(range(position + 1, end[position])):
                     unwrapped.discard(position)
                     reveal(position, REASON_UNWRAP)
                     changed = True

@@ -127,6 +127,7 @@ __all__ = [
     "OPTIONAL_PATTERNS",
     "ALL_PATTERNS",
     "REASON_DISPATCH",
+    "capped_notes",
 ]
 
 Proposal = Tuple[str, Set[int], bool]
@@ -478,9 +479,22 @@ def is_thread_pointer_read(call: Call) -> bool:
     return type(argument) is Name and is_tls_base_read(callee_name(call), argument.text)  # type: ignore[attr-defined]
 
 
-def _note(notes: List[str], text: str) -> None:
-    if text not in notes and len(notes) < MAX_NOTES:
-        notes.append(text)
+def _note(notes: Dict[str, None], text: str) -> None:
+    """Add a distinct hint (``notes`` is an insertion-ordered set); :func:`capped_notes` caps them."""
+    notes.setdefault(text, None)
+
+
+def capped_notes(notes: Sequence[str], limit: int, source: str = "") -> Tuple[str, ...]:
+    """At most ``limit`` of ``notes``; past the cap the last one says how many were left out.
+
+    ``source`` (a pattern name) keeps the markers of different recognizers
+    apart when an engine merges their notes.
+    """
+    if len(notes) <= limit:
+        return tuple(notes)
+    shown = max(limit - 1, 0)
+    what = "%s hints" % source if source else "hints"
+    return tuple(notes[:shown]) + ("at least %d more %s not shown" % (len(notes) - shown, what),)
 
 
 @dataclass
@@ -627,7 +641,7 @@ class MsvcGsRecognizer(Recognizer):
         checks: Set[int] = set()
         failures: Set[int] = set()
         guarded: Set[int] = set()
-        notes: List[str] = []
+        notes: Dict[str, None] = {}
         # cookie copies at each if, limited to the names its condition reads
         # (the only ones accepts() can look up)
         snapshots: Dict[int, Tuple[Tuple[str, ValueKind], ...]] = {}
@@ -709,7 +723,7 @@ class MsvcGsRecognizer(Recognizer):
             ("failure path", path, True),
             ("declaration", declarations, True),
         ]
-        return proposals, unwrap, tuple(notes)
+        return proposals, unwrap, capped_notes(list(notes), MAX_NOTES, self.name)
 
     @staticmethod
     def _fastfail(shape: Shape) -> bool:
@@ -925,7 +939,7 @@ class GccStackProtectorRecognizer(Recognizer):
 
         failure = _with_terminators(ctx, failures)
         failure |= ctx.failure_labels(failure)
-        notes: List[str] = []
+        notes: Dict[str, None] = {}
         # a failure call (named or not) counts only where a canary comparison
         # leads to it; any other condition before it is the program's own
         confirmed = _reached_by_check(ctx, failures, failure, accepts, accepts_bad)
@@ -969,7 +983,7 @@ class GccStackProtectorRecognizer(Recognizer):
             ("failure call", calls, True),
             ("declaration", declarations, True),
         ]
-        return proposals, unwrap, tuple(notes)
+        return proposals, unwrap, capped_notes(list(notes), MAX_NOTES, self.name)
 
     @staticmethod
     def _thread_pointer(shape: Shape) -> bool:

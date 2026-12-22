@@ -9,7 +9,7 @@ from .context import MAX_STATEMENTS, FunctionContext
 from .errors import ParseError
 from .models import MatchResult, Statement, _check_int, _check_keys, _check_str
 from .names import MAX_TARGET_CHARS, is_runtime_routine, is_unconditional_routine, tls_canaries_used
-from .recognizers import Recognizer, builtin_recognizers
+from .recognizers import Recognizer, builtin_recognizers, capped_notes
 
 __all__ = ["HiderEngine", "Analysis", "SKIP_RUNTIME", "SKIP_TOO_LARGE", "SKIP_TOO_COMPLEX", "MAX_NOTES", "MAX_REASON"]
 
@@ -125,7 +125,7 @@ def _distrust_notes(ctx: FunctionContext) -> List[str]:
     return [
         "%s is a routine of this binary that does not look like the runtime routine it is named after, "
         "so calls to it are not hidden" % name
-        for name in sorted(ctx.distrusted & referenced)[:MAX_NOTES]
+        for name in sorted(ctx.distrusted & referenced)
     ]
 
 
@@ -291,7 +291,8 @@ class HiderEngine:
         matches: List[MatchResult] = []
         reasons: Dict[int, str] = {}
         unwrap: Set[int] = set()
-        notes: List[str] = list(_distrust_notes(ctx))
+        # an insertion-ordered set of the distinct notes; capped (with a marker) at the end
+        notes: Dict[str, None] = dict.fromkeys(_distrust_notes(ctx))
         for recognizer in self._recognizers:
             if not self._enabled[recognizer.name]:
                 continue
@@ -301,8 +302,7 @@ class HiderEngine:
                 reasons.setdefault(index, reason[:MAX_REASON])
             unwrap.update(ctx.position(index) for index in result.unwrapped)
             for note in result.notes:
-                if note not in notes and len(notes) < MAX_NOTES:
-                    notes.append(note[:4096])
+                notes.setdefault(note[:4096], None)
         wanted = {ctx.position(index) for match in matches if match.hidden for index in match.stmt_indices}
         kept, why = ctx.enforce_detailed(wanted, unwrap)
         hidden = frozenset(ctx.indices(kept))
@@ -321,4 +321,4 @@ class HiderEngine:
                 for index in revealed:
                     reasons[index] = why.get(ctx.position(index), reasons.get(index, ""))[:MAX_REASON]
         kept_reasons = {index: reason for index, reason in reasons.items() if index not in hidden and reason}
-        return Analysis(ctx.n, hidden, tuple(final), patterns, "", unwrapped, kept_reasons, tuple(notes))
+        return Analysis(ctx.n, hidden, tuple(final), patterns, "", unwrapped, kept_reasons, capped_notes(list(notes), MAX_NOTES))

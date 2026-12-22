@@ -15,7 +15,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, 
 from .engine import SKIP_RUNTIME, SKIP_TOO_COMPLEX, SKIP_TOO_LARGE, Analysis
 from .errors import ParseError
 from .jsonio import DEFAULT_MAX_BYTES, dumps, loads_bounded
-from .models import MAX_ADDRESS, MAX_DEPTH, MAX_INDEX, Statement, _check_int, _check_keys, _check_str
+from .models import MAX_ADDRESS, MAX_DEPTH, MAX_INDEX, MAX_STATEMENT_TEXT, Statement, _check_int, _check_keys, _check_str
 
 __all__ = [
     "ReportItem",
@@ -38,6 +38,7 @@ FORMAT_NAME = "boilerplate-hider-scan"
 FORMAT_VERSION = 2
 SUPPORTED_VERSIONS = (1, 2)
 MAX_TEXT = 65536
+MAX_ITEM_TEXT = MAX_STATEMENT_TEXT  # an item keeps its statement's whole text
 MAX_NAME = 4096
 MAX_ITEMS = 1_000_000
 MAX_FUNCTIONS = 10_000_000
@@ -122,7 +123,7 @@ class ReportItem:
         _check_int("item depth", self.depth, 0, MAX_DEPTH)
         _check_str("item pattern", self.pattern, 64)
         _check_str("item role", self.role, 128)
-        _check_str("item text", self.text, MAX_TEXT)
+        _check_str("item text", self.text, MAX_ITEM_TEXT)
         _check_bool("item hidden", self.hidden)
         _check_str("item reason", self.reason, 256)
 
@@ -384,7 +385,7 @@ def function_report(
                     depth=statement.depth,
                     pattern=match.pattern_name,
                     role=match.role,
-                    text=statement.text[:MAX_TEXT],
+                    text=statement.text,
                     hidden=hidden,
                     reason="" if hidden else analysis.reasons.get(index, "")[:256],
                 )

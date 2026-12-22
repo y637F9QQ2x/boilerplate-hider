@@ -98,7 +98,7 @@ def test_type_list(manifest):
 
 def test_version(manifest):
     assert VERSION_RE.fullmatch(manifest["version"])
-    assert manifest["version"] == "1.0.3"
+    assert manifest["version"] == "1.0.4"
     with open(os.path.join(REPO, "boilerplate_hider", "__init__.py"), encoding="utf-8") as handle:
         tree = ast.parse(handle.read())
     versions = [
@@ -152,6 +152,14 @@ def _readme():
 def _section(readme, heading):
     """The text of one ``## heading`` section (up to the next ``## `` heading)."""
     return readme.split("\n## %s\n" % heading, 1)[1].split("\n## ", 1)[0]
+
+
+def test_readme_explains_installation_before_the_commands():
+    readme = _readme()
+    installation = " ".join(_section(readme, "Installation").split())
+    assert "Extension Manager (Plugins > Manage Extensions)" in installation
+    assert "user plugins folder" in installation
+    assert readme.index("\n## Installation\n") < readme.index("\n## Commands\n")
 
 
 def test_readme_discloses_that_names_are_trusted():

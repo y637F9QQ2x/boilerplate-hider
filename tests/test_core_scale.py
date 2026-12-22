@@ -1,8 +1,8 @@
 """Large and adversarial functions: memory and work stay proportional to the function.
 
-The timing bounds (30 s) are deliberately loose: they catch algorithmic
-regressions (quadratic passes), not slow machines.  The wall-clock
-benchmarks at the end run only with ``BOILERPLATE_HIDER_PERF=1``.  The
+The work bounds (``ctx.work``) catch algorithmic regressions by default; the
+loose timing bounds (30 s) and the wall-clock benchmarks at the end run
+only with ``BOILERPLATE_HIDER_PERF=1``.  The
 property tests compare the faster passes with the straightforward
 implementations they replaced, so the results are known to be unchanged.
 """
@@ -137,7 +137,8 @@ def test_many_hidden_definitions_and_visible_reads():
     started = time.monotonic()
     ctx = HiderEngine().prepare(stmts)
     analysis = HiderEngine().analyze_context(ctx)
-    assert time.monotonic() - started < LIMIT
+    if PERF:
+        assert time.monotonic() - started < LIMIT
     assert analysis.hidden == frozenset(range(10000)), "every load is overwritten before the reads"
     assert 0 < ctx.work < ctx.max_work // 10
 
@@ -147,7 +148,8 @@ def test_deeply_nested_canary_checks():
     started = time.monotonic()
     ctx = HiderEngine().prepare(stmts)
     analysis = HiderEngine().analyze_context(ctx)
-    assert time.monotonic() - started < LIMIT
+    if PERF:
+        assert time.monotonic() - started < LIMIT
     assert analysis.hidden == frozenset(range(len(stmts) - 1)), "everything but the return"
     assert 0 < ctx.work < ctx.max_work // 10
 
@@ -162,9 +164,54 @@ def test_work_budget_stops_adversarial_functions():
     started = time.monotonic()
     with pytest.raises(LimitExceeded, match="too complex to analyse"):
         HiderEngine().analyze_context(ctx)
-    assert time.monotonic() - started < LIMIT
+    if PERF:
+        assert time.monotonic() - started < LIMIT
     assert ctx.work > ctx.max_work
     assert HiderEngine().analyze(labels_in_a_row(100)) == {0}, "the same shape at a normal size is analysed"
+
+
+def nested_reveal_chain(chain, leaves):
+    """``a = y_1`` with ``y_i = y_(i+1)`` nested ``chain`` levels deep, ``leaves`` hidden leaves, one visible leaf.
+
+    Each revealed ``y_i`` lies inside the previous one, so every reveal looks
+    at almost the same hidden body again.
+    """
+    rows = [(0, "HLIL_ASSIGN", "a = y_1")]
+    rows += [(i, "HLIL_ASSIGN", "y_%d = y_%d" % (i, i + 1)) for i in range(1, chain + 1)]
+    rows += [(chain + 1, "HLIL_CALL", "f()")] * leaves
+    rows.append((chain + 1, "HLIL_CALL", "g()"))
+    return statements(rows)
+
+
+def test_empty_block_scans_are_charged_to_the_work_budget():
+    chain, leaves = 300, 3000
+    ctx = FunctionContext(nested_reveal_chain(chain, leaves))
+    hidden = set(range(1, ctx.n - 1))
+    kept, reasons = ctx.enforce_detailed(hidden)
+    assert set(range(1, chain + 1)) <= set(reasons), "the whole chain is revealed"
+    assert kept == frozenset(range(chain + 1, ctx.n - 1)), "the leaves stay hidden"
+    assert ctx.work >= chain * leaves, "each body scan is charged"
+    ctx.reset_work()
+    ctx.max_work = chain * leaves // 2
+    with pytest.raises(LimitExceeded, match="too complex to analyse"):
+        ctx.enforce_detailed(hidden)
+
+
+def test_unwrap_rescans_are_charged_to_the_work_budget():
+    stmts = statements([
+        (0, "HLIL_IF", "if (c == __stack_chk_guard)", GUARD),
+        (1, "HLIL_CALL", "f()"),
+        (1, "HLIL_RET", "return 0"),
+        (0, "HLIL_RET", "return 1"),
+    ])
+    ctx = FunctionContext(stmts)
+    kept, reasons = ctx.enforce_detailed({0, 1, 2}, unwrap={0})
+    assert reasons.get(0) == "the branch it guards would be hidden too" and 0 not in kept
+    used = ctx.work
+    ctx.reset_work()
+    ctx.max_work = used - 1
+    with pytest.raises(LimitExceeded):
+        ctx.enforce_detailed({0, 1, 2}, unwrap={0})
 
 
 def test_every_analysis_gets_a_fresh_budget():

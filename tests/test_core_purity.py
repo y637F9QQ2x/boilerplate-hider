@@ -219,6 +219,7 @@ def test_ci_runs_every_os_and_python_version():
     ci = _text(os.path.join(".github", "workflows", "ci.yml"))
     assert "fail-fast: false" in ci
     assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert "macos" not in ci.lower(), "CI runs on Ubuntu and Windows only"
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
     assert "python -m coverage run -m pytest tests/ -v" in ci and "python -m coverage report" in ci
 

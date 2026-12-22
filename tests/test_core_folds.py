@@ -302,6 +302,49 @@ def test_unnamed_check_note():
     )
 
 
+def test_recognizer_notes_past_the_cap_end_with_a_count():
+    from boilerplate_hider.core import recognizers as recognizers_module
+
+    limit = recognizers_module.MAX_NOTES
+    rows = [
+        (0, "HLIL_VAR_DECLARE", "void var_88", ()),
+        (0, "HLIL_VAR_INIT", "int64_t rax_1 = __security_cookie ^ &var_88", ("__security_cookie",)),
+    ]
+    names = ["sub_1400%05x" % (0x1010 + i) for i in range(limit + 9)]
+    rows += [(0, "HLIL_CALL", "%s(rax_1 ^ &var_88)" % name, (name,)) for name in names]
+    rows += [(0, "HLIL_CALL", "%s(rax_1 ^ &var_88)" % names[0], (names[0],))]  # a repeat adds no hint
+    rows.append((0, "HLIL_RET", "return 0", ()))
+    result = MsvcGsRecognizer().analyze(statements(rows))
+    assert len(result.notes) == limit
+    assert all(name in note for name, note in zip(names, result.notes[:-1]))
+    assert result.notes[-1] == "at least 10 more MSVC_GS hints not shown"
+    exact = recognizers_module.capped_notes(["a", "b"], 2)
+    assert exact == ("a", "b"), "at the cap nothing is replaced"
+
+
+def test_engine_notes_past_the_cap_end_with_a_count():
+    from boilerplate_hider.core import engine as engine_module
+    from boilerplate_hider.core.recognizers import Recognizer
+
+    class Chatty(Recognizer):
+        name = "CHATTY"
+
+        def __init__(self, prefix):
+            self.name = prefix
+            self.prefix = prefix
+
+        def propose_detailed(self, ctx):
+            return [], set(), tuple("%s hint %d" % (self.prefix, i) for i in range(40))
+
+    engine = HiderEngine([Chatty("A"), Chatty("B")])
+    analysis = engine.analyze_detailed(statements([(0, "HLIL_RET", "return 0", ())]))
+    limit = engine_module.MAX_NOTES
+    assert len(analysis.notes) == limit
+    assert analysis.notes[:40] == tuple("A hint %d" % i for i in range(40))
+    assert analysis.notes[-1] == "at least %d more hints not shown" % (80 - (limit - 1))
+    assert Analysis.from_dict(analysis.to_dict()) == analysis, "the capped notes still round-trip"
+
+
 def test_failure_roles():
     matches = GccStackProtectorRecognizer().match(statements(vector("gcc x86-64 -O2 value_ret").rows))
     assert MatchResult([1, 5], "GCC_STACK_PROTECTOR", "canary load", True) in matches

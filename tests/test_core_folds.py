@@ -581,6 +581,72 @@ def test_probe_result_declarations(rows, hidden):
         assert HiderEngine().analyze(statements(rows)) == hidden
 
 
+@pytest.mark.parametrize(
+    "rows, alone, combined",
+    [
+        # the function body holds only the declaration, the probe and a cookie check
+        (
+            [(0, "HLIL_VAR_DECLARE", "int64_t rax"), (0, "HLIL_ASSIGN", "rax = __chkstk()"),
+             (0, "HLIL_CALL", "__security_check_cookie(x)")],
+            {0, 1},
+            {1, 2},
+        ),
+        # a loop body holding only the declaration, the probe and a cookie check
+        (
+            [(0, "HLIL_CALL", "work()"), (0, "HLIL_WHILE", "while (n)"), (1, "HLIL_VAR_DECLARE", "int64_t rax"),
+             (1, "HLIL_ASSIGN", "rax = __chkstk()"), (1, "HLIL_CALL", "__security_check_cookie(x)"),
+             (0, "HLIL_RET", "return 0")],
+            {2, 3},
+            {3, 4},
+        ),
+        # other code in the loop body: the declaration still goes with the probe
+        (
+            [(0, "HLIL_CALL", "work()"), (0, "HLIL_WHILE", "while (n)"), (1, "HLIL_VAR_DECLARE", "int64_t rax"),
+             (1, "HLIL_ASSIGN", "rax = __chkstk()"), (1, "HLIL_CALL", "__security_check_cookie(x)"),
+             (1, "HLIL_ASSIGN", "n = n - 1"), (0, "HLIL_RET", "return 0")],
+            {2, 3},
+            {2, 3, 4},
+        ),
+    ],
+)
+def test_probe_result_declarations_with_other_patterns(rows, alone, combined):
+    """The empty-block check for a probe result's declaration sees every pattern's hidden statements.
+
+    When another pattern hides the rest of the block, the declaration stays
+    visible so the probe and the other boilerplate stay hidden (as in 1.0.4)
+    instead of the consistency rules revealing the whole block.
+    """
+    assert HiderEngine(enabled=["CHKSTK"]).analyze(statements(rows)) == alone
+    analysis = HiderEngine().analyze_detailed(statements(rows))
+    assert analysis.hidden == combined
+    # a declaration left visible this way was never hidden, so it is not reported as revealed
+    assert all(match.hidden for match in analysis.matches if match.pattern_name == "CHKSTK")
+    assert analysis.reasons == {}
+    assert sum(analysis.counts().values()) == len(analysis.hidden)
+
+
+def test_keep_block_content_follows_the_unwrap_rules():
+    """An unwrapped guard owns its branch; it also keeps the function body from counting as emptied."""
+    from boilerplate_hider.core.recognizers import _keep_block_content
+
+    guarded = FunctionContext(statements([
+        (0, "HLIL_IF", "if (c)"), (1, "HLIL_VAR_DECLARE", "int64_t rax"), (1, "HLIL_VAR_DECLARE", "int64_t rcx"),
+        (1, "HLIL_ASSIGN", "rax = __chkstk()"), (0, "HLIL_CALL", "work()"),
+    ]))
+    # the guard is hidden: without unwrap the function body (work() is visible) owns the declarations
+    assert _keep_block_content(guarded, {1, 2}, {0, 1, 2, 3}) == {1, 2}
+    # an unwrapped guard owns its branch, which would be emptied
+    assert _keep_block_content(guarded, {1, 2}, {0, 1, 2, 3}, frozenset({0})) == set()
+    assert _keep_block_content(guarded, {1}, {0, 1, 3}, frozenset({0})) == {1}
+    top = FunctionContext(statements([
+        (0, "HLIL_VAR_DECLARE", "int64_t rax"), (0, "HLIL_IF", "if (c)"), (1, "HLIL_CALL", "work()"),
+    ]))
+    assert _keep_block_content(top, {0}, {0, 1}) == set()
+    # the unwrapped guard's branch stays visible one level up, so the body is not emptied
+    assert _keep_block_content(top, {0}, {0, 1}, frozenset({1})) == {0}
+    assert _keep_block_content(top, set(), {0, 1}) == set()
+
+
 def test_canary_comparison_uses_the_copies_live_at_the_if():
     """A variable that only later holds the canary does not make an earlier if a canary check."""
     rows = [

@@ -527,6 +527,10 @@ class Recognizer:
     needles: Tuple[str, ...] = ()
     default_enabled = True
     kept_reason = REASON_RECOGNISED
+    # roles whose statements the engine leaves visible (and unreported) when
+    # hiding them, together with every other pattern's hidden statements,
+    # would empty a visible block or the function body
+    optional_roles: FrozenSet[str] = frozenset()
 
     def propose(self, ctx: FunctionContext) -> List[Proposal]:  # pragma: no cover - abstract
         raise NotImplementedError
@@ -1036,6 +1040,7 @@ class ChkstkRecognizer(Recognizer):
         "__morestack ...) and an if that only guards one."
     )
     needles = ("chkstk", "alloca_probe", "probestack", "morestack")
+    optional_roles = frozenset({"declaration"})
 
     def propose(self, ctx: FunctionContext) -> List[Proposal]:
         probes = {
@@ -1063,25 +1068,37 @@ class ChkstkRecognizer(Recognizer):
         ]
 
 
-def _keep_block_content(ctx: FunctionContext, declarations: Set[int], hidden: Set[int]) -> Set[int]:
+def _keep_block_content(
+    ctx: FunctionContext, declarations: Set[int], hidden: Set[int], unwrap: Set[int] | FrozenSet[int] = frozenset()
+) -> Set[int]:
     """``declarations`` without those whose hiding would empty a visible block or the function body.
 
     The consistency rules reveal a block (or the whole function) that would
     be left empty, which would bring back the statements hidden without them.
+    ``hidden`` is every statement that would be hidden (``declarations``
+    included); a hidden guard in ``unwrap`` keeps its branch visible, so it
+    owns a block of its own.  The engine calls this again with the hidden
+    statements of every pattern combined.
     """
     if not declarations:
         return set()
     ordered = sorted(hidden)
-    function_emptied = all(position in hidden for position in ctx.children(-1))
+    top_level = ctx.children(-1)
+    function_emptied = all(position in hidden for position in top_level) and not any(p in unwrap for p in top_level)
+    owners: Dict[int, int] = {}  # parent -> nearest owner of a block (memoised: nesting may be deep)
     kept: Set[int] = set()
     for position in declarations:
-        owner = ctx.parent(position)
-        while owner >= 0 and owner in hidden:
-            owner = ctx.parent(owner)
+        start = ctx.parent(position)
+        owner = owners.get(start)
+        if owner is None:
+            owner = start
+            while owner >= 0 and owner in hidden and owner not in unwrap:
+                owner = ctx.parent(owner)
+            owners[start] = owner
         if owner < 0:
             emptied = function_emptied
         else:
-            # every statement nested in the visible owner is hidden
+            # every statement nested in the owner is hidden
             emptied = bisect_left(ordered, ctx.end(owner)) - bisect_left(ordered, owner + 1) == ctx.end(owner) - owner - 1
         if not emptied:
             kept.add(position)

@@ -9,7 +9,7 @@ from .context import MAX_STATEMENTS, FunctionContext
 from .errors import ParseError
 from .models import MatchResult, Statement, _check_int, _check_keys, _check_str
 from .names import MAX_TARGET_CHARS, is_runtime_routine, is_unconditional_routine, tls_canaries_used
-from .recognizers import Recognizer, builtin_recognizers, capped_notes
+from .recognizers import Recognizer, _keep_block_content, builtin_recognizers, capped_notes
 
 __all__ = ["HiderEngine", "Analysis", "SKIP_RUNTIME", "SKIP_TOO_LARGE", "SKIP_TOO_COMPLEX", "MAX_NOTES", "MAX_REASON"]
 
@@ -297,17 +297,30 @@ class HiderEngine:
         unwrap: Set[int] = set()
         # an insertion-ordered set of the distinct notes; capped (with a marker) at the end
         notes: Dict[str, None] = dict.fromkeys(_distrust_notes(ctx))
+        optional: Set[int] = set()
+        required: Set[int] = set()
         for recognizer in self._recognizers:
             if not self._enabled[recognizer.name]:
                 continue
             result = recognizer.analyze(ctx.statements, ctx)
             matches.extend(result.matches)
+            for match in result.matches:
+                if match.hidden:
+                    claims = optional if match.role in recognizer.optional_roles else required
+                    claims.update(ctx.position(index) for index in match.stmt_indices)
             for index, reason in result.reasons.items():
                 reasons.setdefault(index, reason[:MAX_REASON])
             unwrap.update(ctx.position(index) for index in result.unwrapped)
             for note in result.notes:
                 notes.setdefault(note[:4096], None)
-        wanted = {ctx.position(index) for match in matches if match.hidden for index in match.stmt_indices}
+        wanted = optional | required
+        # an optional statement (a stack probe result's declaration ...) whose
+        # hiding, with every pattern's hidden statements combined, would empty
+        # a visible block or the function body stays visible instead of
+        # making the consistency rules reveal that whole block again
+        optional -= required
+        dropped = optional - _keep_block_content(ctx, optional, wanted, unwrap)
+        wanted -= dropped
         kept, why = ctx.enforce_detailed(wanted, unwrap)
         hidden = frozenset(ctx.indices(kept))
         unwrapped = frozenset(ctx.indices(ctx.unwrapped_after(kept, unwrap)))
@@ -317,7 +330,8 @@ class HiderEngine:
                 final.append(match)
                 continue
             shown = [index for index in match.stmt_indices if index in hidden]
-            revealed = [index for index in match.stmt_indices if index not in hidden]
+            # a dropped optional statement was never hidden, so it is not reported
+            revealed = [index for index in match.stmt_indices if index not in hidden and ctx.position(index) not in dropped]
             if shown:
                 final.append(MatchResult(shown, match.pattern_name, match.role, True))
             if revealed:

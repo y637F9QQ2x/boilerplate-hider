@@ -58,7 +58,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from dataclasses import dataclass, field
-from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .context import FunctionContext
 from .errors import ParseError
@@ -1061,11 +1061,79 @@ class ChkstkRecognizer(Recognizer):
         # plus the declarations of the guard's variables; the consistency
         # rules keep any declaration a visible statement still uses
         declarations = (results | ctx.related_declarations(guards)) - guards - probes
+        dropped, dependent = _settle_optional(ctx, declarations, probes | guards, guards)
         return [
             ("probe call", probes, True),
-            ("probe check", guards, True),
-            ("declaration", _keep_block_content(ctx, declarations, probes | guards | declarations), True),
+            ("probe check", guards - dependent, True),
+            ("declaration", declarations - dropped, True),
         ]
+
+
+def _settle_optional(
+    ctx: FunctionContext,
+    optional: Set[int],
+    required: Set[int],
+    foldable: Set[int] | FrozenSet[int],
+    unwrap: Set[int] | FrozenSet[int] = frozenset(),
+) -> Tuple[Set[int], Set[int]]:
+    """``(dropped, dependent)``: the optional statements to leave visible and the claims that fall with them.
+
+    ``optional`` and ``required`` are the statements proposed for hiding;
+    ``foldable`` are the required ones (guards) that were folded because
+    their whole body was proposed.  A foldable guard holding a statement that
+    stays visible (one nobody hides, or a dropped one) cannot be hidden: it
+    is ``dependent`` and no longer claimed, so the consistency rules never
+    treat it as hidden (their empty-function check would otherwise reveal
+    every other pattern's statements).  A hidden guard in ``unwrap`` keeps
+    its branch visible and stops that walk.  Optional declarations of the
+    variables a dependent guard reads stay visible with it.
+
+    An optional statement (a probe result's declaration) is dropped when
+    hiding it would empty a visible block or the function body (see
+    :func:`_keep_block_content`).  Declarations of a value a required
+    statement produces (``rax = __chkstk()``) are dropped first; any other
+    optional declaration only when its block is still emptied without them.
+    The empty-block check runs once: a dependent guard holds a visible
+    statement, so no block is newly emptied by the walk, and leaving more
+    statements visible never empties one either.
+    """
+    hidden = set(optional) | set(required)
+    live = set(optional) - set(required)
+    dropped: Set[int] = set()
+    dependent: Set[int] = set()
+    seen: Set[int] = set()
+
+    def fall(sources: Iterable[int]) -> None:
+        pending = sorted(sources)
+        while pending:
+            fresh: Set[int] = set()
+            for position in pending:
+                owner = ctx.parent(position)
+                while owner >= 0 and owner in hidden and owner not in unwrap and owner not in seen:
+                    seen.add(owner)
+                    if owner in foldable:
+                        fresh.add(owner)
+                    owner = ctx.parent(owner)
+            dependent.update(fresh)
+            hidden.difference_update(fresh)
+            # a declaration the visible guard reads stays too (and so do the guards around it)
+            orphans = (live & ctx.related_declarations(fresh)) - dropped if fresh else set()
+            dropped.update(orphans)
+            hidden.difference_update(orphans)
+            pending = sorted(orphans)
+
+    fall(position for position in range(ctx.n) if position not in hidden)
+    names: Set[str] = set()
+    for position in required:
+        names.update(ctx.writes(position))
+    produced = {position for name in names for position in ctx.declarations(name)} & live
+    for first in (True, False):
+        tier = (produced if first else live - produced) - dropped
+        gone = tier - _keep_block_content(ctx, tier, hidden, unwrap)
+        dropped.update(gone)
+        hidden.difference_update(gone)
+        fall(gone)
+    return dropped, dependent
 
 
 def _keep_block_content(
@@ -1077,8 +1145,9 @@ def _keep_block_content(
     be left empty, which would bring back the statements hidden without them.
     ``hidden`` is every statement that would be hidden (``declarations``
     included); a hidden guard in ``unwrap`` keeps its branch visible, so it
-    owns a block of its own.  The engine calls this again with the hidden
-    statements of every pattern combined.
+    owns a block of its own.  :func:`_settle_optional` calls this (in the
+    recognizer and again in the engine, with the hidden statements of every
+    pattern combined).
     """
     if not declarations:
         return set()

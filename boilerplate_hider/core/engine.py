@@ -5,11 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
-from .context import MAX_STATEMENTS, FunctionContext
+from .context import MAX_STATEMENTS, REASON_NESTED, FunctionContext
 from .errors import ParseError
 from .models import MatchResult, Statement, _check_int, _check_keys, _check_str
 from .names import MAX_TARGET_CHARS, is_runtime_routine, is_unconditional_routine, tls_canaries_used
-from .recognizers import Recognizer, _keep_block_content, builtin_recognizers, capped_notes
+from .recognizers import Recognizer, _settle_optional, builtin_recognizers, capped_notes
 
 __all__ = ["HiderEngine", "Analysis", "SKIP_RUNTIME", "SKIP_TOO_LARGE", "SKIP_TOO_COMPLEX", "MAX_NOTES", "MAX_REASON"]
 
@@ -299,29 +299,41 @@ class HiderEngine:
         notes: Dict[str, None] = dict.fromkeys(_distrust_notes(ctx))
         optional: Set[int] = set()
         required: Set[int] = set()
+        # patterns whose claims may rest on optional statements (a guard
+        # folded because a declaration counted towards its body), and those claims
+        settling: Set[str] = set()
+        foldable: Set[int] = set()
         for recognizer in self._recognizers:
             if not self._enabled[recognizer.name]:
                 continue
+            if recognizer.optional_roles:
+                settling.add(recognizer.name)
             result = recognizer.analyze(ctx.statements, ctx)
             matches.extend(result.matches)
             for match in result.matches:
                 if match.hidden:
-                    claims = optional if match.role in recognizer.optional_roles else required
-                    claims.update(ctx.position(index) for index in match.stmt_indices)
+                    positions = [ctx.position(index) for index in match.stmt_indices]
+                    if match.role in recognizer.optional_roles:
+                        optional.update(positions)
+                    else:
+                        required.update(positions)
+                        if recognizer.optional_roles:
+                            foldable.update(positions)
             for index, reason in result.reasons.items():
                 reasons.setdefault(index, reason[:MAX_REASON])
             unwrap.update(ctx.position(index) for index in result.unwrapped)
             for note in result.notes:
                 notes.setdefault(note[:4096], None)
-        wanted = optional | required
         # an optional statement (a stack probe result's declaration ...) whose
         # hiding, with every pattern's hidden statements combined, would empty
         # a visible block or the function body stays visible instead of
-        # making the consistency rules reveal that whole block again
-        optional -= required
-        dropped = optional - _keep_block_content(ctx, optional, wanted, unwrap)
-        wanted -= dropped
+        # making the consistency rules reveal that whole block again; the
+        # hidden guards around it fall with it (they cannot hide visible code)
+        dropped, dependent = _settle_optional(ctx, optional, required, foldable, unwrap)
+        wanted = (optional | required) - dropped - dependent
         kept, why = ctx.enforce_detailed(wanted, unwrap)
+        for position in dependent:
+            why.setdefault(position, REASON_NESTED)
         hidden = frozenset(ctx.indices(kept))
         unwrapped = frozenset(ctx.indices(ctx.unwrapped_after(kept, unwrap)))
         final: List[MatchResult] = []
@@ -330,8 +342,10 @@ class HiderEngine:
                 final.append(match)
                 continue
             shown = [index for index in match.stmt_indices if index in hidden]
-            # a dropped optional statement was never hidden, so it is not reported
-            revealed = [index for index in match.stmt_indices if index not in hidden and ctx.position(index) not in dropped]
+            # a dropped optional statement was never hidden, and neither was a
+            # guard of the same pattern that only folded with it, so neither is reported
+            quiet = dropped | dependent if match.pattern_name in settling else dropped
+            revealed = [index for index in match.stmt_indices if index not in hidden and ctx.position(index) not in quiet]
             if shown:
                 final.append(MatchResult(shown, match.pattern_name, match.role, True))
             if revealed:

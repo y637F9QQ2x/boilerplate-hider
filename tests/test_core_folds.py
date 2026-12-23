@@ -33,8 +33,10 @@ from boilerplate_hider.core.recognizers import (
     MsvcEhPrologRecognizer,
     MsvcGsRecognizer,
     MsvcRtcRecognizer,
+    Recognizer,
     RecognizerResult,
     all_recognizers,
+    builtin_recognizers,
 )
 from boilerplate_hider.core.syntax import TERMINATOR_FORMS, TRAP, parse_statement
 
@@ -607,6 +609,53 @@ def test_probe_result_declarations(rows, hidden):
             {2, 3},
             {2, 3, 4},
         ),
+        # the function body holds only a guarded probe and a cookie check: the guard
+        # folded only because the declaration counted towards its body, so it stays
+        # visible with the declaration (as in 1.0.4) and the cookie check stays hidden
+        (
+            [(0, "HLIL_IF", "if (c)"), (1, "HLIL_VAR_DECLARE", "int64_t rax"),
+             (1, "HLIL_ASSIGN", "rax = __chkstk()"), (0, "HLIL_CALL", "__security_check_cookie(x)")],
+            {0, 1, 2},
+            {2, 3},
+        ),
+        # the same with the guard's variable declared: that declaration stays with the guard
+        (
+            [(0, "HLIL_VAR_DECLARE", "int32_t c"), (0, "HLIL_IF", "if (c)"), (1, "HLIL_VAR_DECLARE", "int64_t rax"),
+             (1, "HLIL_ASSIGN", "rax = __chkstk()"), (0, "HLIL_CALL", "__security_check_cookie(x)")],
+            {0, 1, 2, 3},
+            {3, 4},
+        ),
+        # a guarded probe in an otherwise empty loop body next to a cookie check
+        (
+            [(0, "HLIL_CALL", "work()"), (0, "HLIL_WHILE", "while (n)"), (1, "HLIL_IF", "if (c)"),
+             (2, "HLIL_VAR_DECLARE", "int64_t rax"), (2, "HLIL_ASSIGN", "rax = __chkstk()"),
+             (1, "HLIL_CALL", "__security_check_cookie(x)"), (0, "HLIL_RET", "return 0")],
+            {2, 3, 4},
+            {4, 5},
+        ),
+        # only the probe result's declaration needs to stay; the guard variable's goes
+        (
+            [(0, "HLIL_VAR_DECLARE", "int32_t c"), (0, "HLIL_VAR_DECLARE", "int64_t rax"), (0, "HLIL_IF", "if (c)"),
+             (1, "HLIL_ASSIGN", "rax = __chkstk()"), (0, "HLIL_CALL", "__security_check_cookie(x)")],
+            {0, 1, 2, 3},
+            {0, 2, 3, 4},
+        ),
+        # a guard folded around an if nobody hides (holding only a result declaration)
+        # is not a probe check; the cookie check stays hidden
+        (
+            [(0, "HLIL_IF", "if (c)"), (1, "HLIL_ASSIGN", "rax = __chkstk()"), (1, "HLIL_IF", "if (d)"),
+             (2, "HLIL_VAR_DECLARE", "int64_t rax"), (0, "HLIL_CALL", "__security_check_cookie(x)")],
+            {1},
+            {1, 4},
+        ),
+        # with other code after it the guard, the declaration and the probe all go
+        (
+            [(0, "HLIL_IF", "if (c)"), (1, "HLIL_VAR_DECLARE", "int64_t rax"),
+             (1, "HLIL_ASSIGN", "rax = __chkstk()"), (0, "HLIL_CALL", "__security_check_cookie(x)"),
+             (0, "HLIL_RET", "return 0")],
+            {0, 1, 2},
+            {0, 1, 2, 3},
+        ),
     ],
 )
 def test_probe_result_declarations_with_other_patterns(rows, alone, combined):
@@ -645,6 +694,95 @@ def test_keep_block_content_follows_the_unwrap_rules():
     # the unwrapped guard's branch stays visible one level up, so the body is not emptied
     assert _keep_block_content(top, {0}, {0, 1}, frozenset({1})) == {0}
     assert _keep_block_content(top, set(), {0, 1}) == set()
+
+
+def test_settle_optional_drops_the_guards_that_folded_with_a_dropped_declaration():
+    """A guard around a dropped declaration is dependent; its variable's declaration goes with it."""
+    from boilerplate_hider.core.recognizers import _settle_optional
+
+    ctx = FunctionContext(statements([
+        (0, "HLIL_VAR_DECLARE", "int32_t c"), (0, "HLIL_IF", "if (c)"), (1, "HLIL_IF", "if (c > 1)"),
+        (2, "HLIL_VAR_DECLARE", "int64_t rax"), (2, "HLIL_ASSIGN", "rax = __chkstk()"),
+        (0, "HLIL_CALL", "__security_check_cookie(x)"),
+    ]))
+    # everything hidden would empty the function: the result declaration is dropped,
+    # both nested guards fall with it, and so does the declaration only they read
+    assert _settle_optional(ctx, {0, 3}, {1, 2, 4, 5}, {1, 2}) == ({0, 3}, {1, 2})
+    # an unwrapped guard keeps its branch visible: the walk stops below it
+    assert _settle_optional(ctx, {3}, {1, 2, 4, 5}, {1, 2}, frozenset({1})) == ({3}, {2})
+    # a guard that is not foldable (another pattern's claim) is left to the consistency rules
+    assert _settle_optional(ctx, {0, 3}, {1, 2, 4, 5}, {2}) == ({0, 3}, {2})
+    # nothing is emptied: nothing changes
+    assert _settle_optional(ctx, {0, 3}, {1, 2, 4}, {1, 2}) == (set(), set())
+    # the declaration claimed by nobody stays visible, so the guards around it cannot fold
+    assert _settle_optional(ctx, set(), {1, 2, 4, 5}, {1, 2}) == (set(), {1, 2})
+    # a statement claimed as required is never dropped
+    assert _settle_optional(ctx, {3}, {1, 2, 3, 4, 5}, {1, 2}) == (set(), set())
+
+
+def test_settle_optional_follows_a_dependent_guards_declarations_to_their_guards():
+    """The declaration a dependent guard reads stays visible, and so do the hidden guards around it."""
+    from boilerplate_hider.core.recognizers import _settle_optional
+
+    ctx = FunctionContext(statements([
+        (0, "HLIL_CALL", "work()"), (0, "HLIL_IF", "if (e)"), (1, "HLIL_VAR_DECLARE", "int32_t c"),
+        (0, "HLIL_WHILE", "while (n)"), (1, "HLIL_IF", "if (c)"),
+        (2, "HLIL_VAR_DECLARE", "int64_t rax"), (2, "HLIL_ASSIGN", "rax = __chkstk()"),
+        (1, "HLIL_CALL", "__security_check_cookie(x)"), (0, "HLIL_RET", "return 0"),
+    ]))
+    # the loop body would be emptied: rax's declaration stays and its guard (4) falls;
+    # the guard reads c, so c's declaration stays, and the hidden if (1) around it falls
+    assert _settle_optional(ctx, {2, 5}, {1, 4, 6, 7}, {1, 4}) == ({2, 5}, {1, 4})
+    # without the loop body being emptied nothing changes
+    assert _settle_optional(ctx, {2, 5}, {1, 4, 6}, {1, 4}) == (set(), set())
+
+
+def test_settle_optional_guard_holding_unclaimed_code_is_dependent():
+    """A guard folded around an if nobody hides cannot be hidden, whatever is dropped."""
+    from boilerplate_hider.core.recognizers import _settle_optional
+
+    ctx = FunctionContext(statements([
+        (0, "HLIL_IF", "if (c)"), (1, "HLIL_ASSIGN", "rax = __chkstk()"), (1, "HLIL_IF", "if (d)"),
+        (2, "HLIL_VAR_DECLARE", "int64_t rax"), (0, "HLIL_CALL", "work()"),
+    ]))
+    # the if (d) around only the declaration is not claimed, so the guard holding it falls;
+    # the declaration would empty that if's body, so it stays as well
+    assert _settle_optional(ctx, {3}, {0, 1}, {0}) == ({3}, {0})
+
+
+def test_settle_optional_drops_result_declarations_before_guard_declarations():
+    """Leaving a probe result's declaration visible is enough to keep a block; the guard's stays hidden."""
+    from boilerplate_hider.core.recognizers import _settle_optional
+
+    ctx = FunctionContext(statements([
+        (0, "HLIL_VAR_DECLARE", "int32_t c"), (0, "HLIL_VAR_DECLARE", "int64_t rax"), (0, "HLIL_IF", "if (c)"),
+        (1, "HLIL_ASSIGN", "rax = __chkstk()"), (0, "HLIL_CALL", "__security_check_cookie(x)"),
+    ]))
+    assert _settle_optional(ctx, {0, 1}, {2, 3, 4}, {2}) == ({1}, set())
+    # with no result declaration to leave visible the guard's declaration is the one left
+    # visible (the guard does not hold it, so the guard stays folded)
+    assert _settle_optional(ctx, {0}, {1, 2, 3, 4}, {2}) == ({0}, set())
+
+
+class _HeaderOnly(Recognizer):
+    """A test pattern that claims every ``if (c)`` header (no optional roles)."""
+
+    name = "HEADER"
+
+    def propose(self, ctx):
+        return [("header", {p for p in range(ctx.n) if ctx.statements[p].text == "if (c)"}, True)]
+
+
+def test_dependent_guard_of_another_pattern_is_reported_as_revealed():
+    """Only the pattern whose fold rested on the dropped declaration stays quiet about its guard."""
+    rows = [(0, "HLIL_IF", "if (c)"), (1, "HLIL_VAR_DECLARE", "int64_t rax"),
+            (1, "HLIL_ASSIGN", "rax = __chkstk()"), (0, "HLIL_CALL", "__security_check_cookie(x)")]
+    recognizers = [_HeaderOnly()] + [r for r in builtin_recognizers() if r.name in ("CHKSTK", "MSVC_GS")]
+    analysis = HiderEngine(recognizers).analyze_detailed(statements(rows))
+    assert analysis.hidden == {2, 3}
+    revealed = [(m.pattern_name, m.stmt_indices) for m in analysis.matches if not m.hidden]
+    assert revealed == [("HEADER", [0])]
+    assert analysis.reasons == {0: "contains visible code"}
 
 
 def test_canary_comparison_uses_the_copies_live_at_the_if():

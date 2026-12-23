@@ -98,7 +98,7 @@ def test_type_list(manifest):
 
 def test_version(manifest):
     assert VERSION_RE.fullmatch(manifest["version"])
-    assert manifest["version"] == "1.0.4"
+    assert manifest["version"] == "1.0.5"
     with open(os.path.join(REPO, "boilerplate_hider", "__init__.py"), encoding="utf-8") as handle:
         tree = ast.parse(handle.read())
     versions = [

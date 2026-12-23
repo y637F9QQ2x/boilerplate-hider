@@ -535,6 +535,43 @@ def test_probe_with_unpacked_results(rows, hidden):
         ),
         # a declaration unrelated to the probe is never proposed
         ([(0, "HLIL_VAR_DECLARE", "int64_t other"), (0, "HLIL_CALL", "__chkstk()"), (0, "HLIL_CALL", "work()")], {1}),
+        # (a) an if whose body is only the declaration and the probe folds as a probe check
+        (
+            [(0, "HLIL_CALL", "work()"), (0, "HLIL_IF", "if (n > 0x1000)"),
+             (1, "HLIL_VAR_DECLARE", "int64_t rax"), (1, "HLIL_ASSIGN", "rax = __chkstk()"),
+             (0, "HLIL_RET", "return 0")],
+            {1, 2, 3},
+        ),
+        # a loop body with other code: the declaration goes with the probe
+        (
+            [(0, "HLIL_CALL", "work()"), (0, "HLIL_WHILE", "while (n > 0x1000)"),
+             (1, "HLIL_VAR_DECLARE", "int64_t rax"), (1, "HLIL_ASSIGN", "rax = __chkstk()"),
+             (1, "HLIL_ASSIGN", "n = n - 0x1000"), (0, "HLIL_RET", "return 0")],
+            {2, 3},
+        ),
+        # (b) a block that cannot fold (a loop body) holding only the two: the probe is hidden,
+        # the declaration stays so the block is not emptied
+        (
+            [(0, "HLIL_CALL", "work()"), (0, "HLIL_WHILE", "while (n > 0x1000)"),
+             (1, "HLIL_VAR_DECLARE", "int64_t rax"), (1, "HLIL_ASSIGN", "rax = __chkstk()"),
+             (0, "HLIL_RET", "return 0")],
+            {3},
+        ),
+        # a folded check that would empty the loop around it: the declaration stays, the probe goes
+        (
+            [(0, "HLIL_CALL", "work()"), (0, "HLIL_WHILE", "while (n > 0x1000)"),
+             (1, "HLIL_IF", "if (n > 0x2000)"), (2, "HLIL_VAR_DECLARE", "int64_t rax"),
+             (2, "HLIL_ASSIGN", "rax = __chkstk()"), (0, "HLIL_RET", "return 0")],
+            {4},
+        ),
+        # an if around only a probe result's declaration is not a probe check
+        (
+            [(0, "HLIL_IF", "if (n > 0x1000)"), (1, "HLIL_VAR_DECLARE", "int64_t rax"),
+             (0, "HLIL_ASSIGN", "rax = __chkstk()"), (0, "HLIL_CALL", "work()")],
+            {2},
+        ),
+        # (c) the declaration and the probe are the whole function body: the probe is hidden
+        ([(0, "HLIL_VAR_DECLARE", "int64_t rax"), (0, "HLIL_ASSIGN", "rax = __chkstk()")], {1}),
     ],
 )
 def test_probe_result_declarations(rows, hidden):

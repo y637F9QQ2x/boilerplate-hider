@@ -56,6 +56,7 @@ the real branch is *unwrapped*: it stays visible one level up.
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
@@ -1042,12 +1043,49 @@ class ChkstkRecognizer(Recognizer):
             for position in range(ctx.n)
             if _pure_call(ctx.shape(position), PROBE_SYMBOLS, allow_result=True, distrusted=ctx.distrusted)
         }
-        guards = ctx.enclosing_ifs(probes)
-        # declarations of the guard's variables and of a probe's separately
-        # declared results (``int64_t rax`` ... ``rax = __chkstk()``); the
-        # consistency rules keep any declaration a visible statement still uses
-        declarations = ctx.related_declarations(probes | guards) - guards - probes if probes else set()
-        return [("probe call", probes, True), ("probe check", guards, True), ("declaration", declarations, True)]
+        # declarations of a probe's separately declared results (``int64_t
+        # rax`` ... ``rax = __chkstk()``); they count towards an if's body, so
+        # an if around only them and the probe still folds as a probe check
+        results = ctx.related_declarations(probes) - probes
+        ordered = sorted(probes)
+        guards = {
+            guard
+            for guard in ctx.enclosing_ifs(probes | results)
+            if bisect_left(ordered, ctx.end(guard)) > bisect_left(ordered, guard)  # holds a probe
+        }
+        # plus the declarations of the guard's variables; the consistency
+        # rules keep any declaration a visible statement still uses
+        declarations = (results | ctx.related_declarations(guards)) - guards - probes
+        return [
+            ("probe call", probes, True),
+            ("probe check", guards, True),
+            ("declaration", _keep_block_content(ctx, declarations, probes | guards | declarations), True),
+        ]
+
+
+def _keep_block_content(ctx: FunctionContext, declarations: Set[int], hidden: Set[int]) -> Set[int]:
+    """``declarations`` without those whose hiding would empty a visible block or the function body.
+
+    The consistency rules reveal a block (or the whole function) that would
+    be left empty, which would bring back the statements hidden without them.
+    """
+    if not declarations:
+        return set()
+    ordered = sorted(hidden)
+    function_emptied = all(position in hidden for position in ctx.children(-1))
+    kept: Set[int] = set()
+    for position in declarations:
+        owner = ctx.parent(position)
+        while owner >= 0 and owner in hidden:
+            owner = ctx.parent(owner)
+        if owner < 0:
+            emptied = function_emptied
+        else:
+            # every statement nested in the visible owner is hidden
+            emptied = bisect_left(ordered, ctx.end(owner)) - bisect_left(ordered, owner + 1) == ctx.end(owner) - owner - 1
+        if not emptied:
+            kept.add(position)
+    return kept
 
 
 # --------------------------------------------------------------------------

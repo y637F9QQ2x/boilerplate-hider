@@ -106,7 +106,7 @@ def test_only_adapter_and_plugin_import_binaryninja(path):
 
 FORBIDDEN_MODULES = {
     "tomllib", "subprocess", "socket", "ssl", "urllib", "http", "ftplib", "smtplib", "requests", "ctypes", "pickle",
-    "marshal", "shelve", "multiprocessing", "webbrowser", "asyncio",
+    "marshal", "shelve", "multiprocessing", "webbrowser", "asyncio", "builtins",
 }
 FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
 FORBIDDEN_OS = ("system", "popen", "startfile", "fork", "forkpty", "remove", "unlink")
@@ -161,8 +161,10 @@ def forbidden_builtin_access(node):
     """Name of a forbidden builtin reached through the builtins module, else None.
 
     Catches ``builtins.eval``, ``getattr(builtins, "exec")`` /
-    ``getattr(__builtins__, "exec")`` and ``__builtins__["compile"]``.
-    Attributes of other objects (``re.compile``) are not flagged.
+    ``getattr(__builtins__, "exec")``, ``__builtins__["compile"]``,
+    ``__builtins__.__dict__["eval"]`` and ``vars(__builtins__)["exec"]``.
+    Attributes of other objects (``re.compile``) are not flagged.  Any
+    import of the ``builtins`` module is rejected through FORBIDDEN_MODULES.
     """
     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
         if node.value.id in _BUILTINS_NAMES and node.attr in FORBIDDEN_CALLS:
@@ -174,11 +176,22 @@ def forbidden_builtin_access(node):
             and isinstance(name, ast.Constant) and name.value in FORBIDDEN_CALLS
         ):
             return name.value
-    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "__builtins__":
+    if isinstance(node, ast.Subscript) and _builtins_namespace(node.value):
         key = node.slice
         if isinstance(key, ast.Constant) and key.value in FORBIDDEN_CALLS:
             return key.value
     return None
+
+
+def _builtins_namespace(node):
+    """``__builtins__``, ``<builtins>.__dict__`` or ``vars(<builtins>)``."""
+    if isinstance(node, ast.Name):
+        return node.id == "__builtins__"
+    if isinstance(node, ast.Attribute) and node.attr == "__dict__":
+        return isinstance(node.value, ast.Name) and node.value.id in _BUILTINS_NAMES
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "vars" and len(node.args) == 1:
+        return isinstance(node.args[0], ast.Name) and node.args[0].id in _BUILTINS_NAMES
+    return False
 
 
 @pytest.mark.parametrize(
@@ -198,11 +211,34 @@ def forbidden_builtin_access(node):
         ("__builtins__['len']", None),
         ("table['eval']", None),
         ("__builtins__[key]", None),
+        ("__builtins__.__dict__['eval']", "eval"),
+        ("builtins.__dict__['exec']", "exec"),
+        ("vars(__builtins__)['compile']", "compile"),
+        ("vars(builtins)['__import__']", "__import__"),
+        ("__builtins__.__dict__['len']", None),
+        ("vars(obj)['eval']", None),
+        ("obj.__dict__['eval']", None),
+        ("vars()['eval']", None),
     ],
 )
 def test_forbidden_builtin_access_detection(source, found):
     hits = {forbidden_builtin_access(node) for node in ast.walk(ast.parse(source))} - {None}
     assert hits == ({found} if found else set())
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import builtins",
+        "import builtins as b\nb.eval('1')",
+        "from builtins import eval as evaluate",
+        "from builtins import *",
+    ],
+)
+def test_builtins_module_imports_are_forbidden(source):
+    """Aliased and from-imports of the builtins module cannot slip past test_no_forbidden_constructs."""
+    tops = {module.split(".")[0] for level, module in imported_modules(ast.parse(source)) if level == 0}
+    assert tops & FORBIDDEN_MODULES == {"builtins"}
 
 
 def test_forbidden_os_names():

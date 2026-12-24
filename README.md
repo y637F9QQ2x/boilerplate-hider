@@ -4,8 +4,8 @@ Boilerplate Hider hides compiler-inserted boilerplate in Binary Ninja's High Lev
 IL: MSVC `/GS` stack cookies, GCC/Clang stack-protector canaries, Control Flow Guard
 check calls and stack probes. It works as a render layer that filters the displayed
 lines and leaves the database and the analysis unchanged. The only exception is the
-explicit Apply Runtime Prototypes command, which changes the database after asking
-for confirmation. Switch the layer off and everything is visible again.
+explicit "Apply Runtime Prototypes..." command, which changes the database after
+asking for confirmation. Switch the layer off and everything is visible again.
 
 ```
 before                                            after

@@ -307,8 +307,8 @@ PLAIN_FORWARDER = Vector(
     "forward_message",
     "constructed: a function without any boilerplate",
     _rows(
-        (0, VI, "int32_t arg_20 = arg4"),
-        (0, RET, "return log_message(arg1, 0x2b, arg3, zx.q(arg2), &arg_20, 4, 0)", ("log_message",)),
+        (0, VI, "int32_t level = arg4 & 7"),
+        (0, RET, "return log_message(arg1, level, arg3, zx.q(arg2))", ("log_message",)),
     ),
     frozenset(),
     {},

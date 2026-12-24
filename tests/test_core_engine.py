@@ -280,7 +280,7 @@ def test_analysis_reason_keys_accept_ascii_digits():
 
 
 def test_spec_example_statement_lists():
-    # Statement(index, text, kind, refs) exactly as in the specification
+    # Statement(index, text, kind, refs) in the core's positional constructor order
     stmts = [
         Statement(0, "int64_t rax_1 = __security_cookie ^ &var_58", "var_init", ["__security_cookie"]),
         Statement(1, "work(arg1)", "call", ["work"]),

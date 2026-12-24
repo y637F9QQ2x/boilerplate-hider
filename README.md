@@ -3,9 +3,9 @@
 Boilerplate Hider hides compiler-inserted boilerplate in Binary Ninja's High Level
 IL: MSVC `/GS` stack cookies, GCC/Clang stack-protector canaries, Control Flow Guard
 check calls and stack probes. It works as a render layer that filters the displayed
-lines and leaves the database and the analysis unchanged. The one command that
-changes the database is Apply Runtime Prototypes..., which runs only when you start
-it. Switch the layer off and everything is visible again.
+lines and leaves the database and the analysis unchanged. The only exception is the
+explicit Apply Runtime Prototypes command, which changes the database after asking
+for confirmation. Switch the layer off and everything is visible again.
 
 ```
 before                                            after
@@ -91,13 +91,13 @@ the same way. A branch that could fall through into the failure is never folded.
 A failure call (named or not) is hidden only where a comparison of canary or cookie
 values (a saved copy with the live value) leads to it: inside an `if` with such a
 condition, on the failure side of a folded check, or after a label that such an `if`
-jumps to. An `if` around a failure call is hidden only under such a condition. `if (r == 0) { __stack_chk_fail(); noreturn }`
-is an ordinary abort path of the program, so the `if` stays, and with it the call
-(an `if` body never becomes empty). The inverted form
-`if (r != 0) return r; __stack_chk_fail(); noreturn`, a failure call at the top
-level after real code, and a second failure call next to a real canary check stay
-visible as well. These rules cover `__report_gsfailure(r)`, `__fastfail(2)` and the
-unnamed routines below too.
+jumps to. An `if` around a failure call is hidden only under such a condition.
+`if (r == 0) { __stack_chk_fail(); noreturn }` is an ordinary abort path of the
+program, so the `if` stays, and with it the call (an `if` body never becomes empty).
+The inverted form `if (r != 0) return r; __stack_chk_fail(); noreturn`, a failure
+call at the top level after real code, and a second failure call next to a real
+canary check stay visible as well. These rules cover `__report_gsfailure(r)`,
+`__fastfail(2)` and the unnamed routines below too.
 
 ### Stripped binaries
 
@@ -112,19 +112,21 @@ list such routines in their Hints section so you can rename them.
 ### Labels
 
 `if (bad) goto label; ... label: __stack_chk_fail(); noreturn` is one failure block:
-the `if`, the `goto`, the label and the failure call are hidden together. A `goto` from real code to such a label stays (also when it is the whole
-body of an `if` whose condition is not a canary check), and so do the label and the
-failure after it.
+the `if`, the `goto`, the label and the failure call are hidden together. A `goto`
+from real code to such a label stays (also when it is the whole body of an `if`
+whose condition is not a canary check), and so do the label and the failure after
+it.
 
 ## What stays visible
 
 A recognised statement stays visible when:
 
 - real code may read its value (see below);
-- it is control flow. `return __security_check_cookie(...)`, loops, every `if`
+- it is control flow: `return __security_check_cookie(...)`, loops, every `if`
   that contains real code and cannot be folded, and tail calls stay, together with the
-  definitions they read. A failure tail call (`return __stack_chk_fail() __tailcall`)
-  is hidden only together with the check guarding it;
+  definitions they read, while a failure tail call
+  (`return __stack_chk_fail() __tailcall`) is hidden only together with the check
+  guarding it;
 - hiding it would empty a block: an `if`, `else` or loop body never becomes empty,
   and neither does the function body;
 - it belongs to lines that render together, which cannot be split: an `if` and its
@@ -132,7 +134,7 @@ A recognised statement stays visible when:
   `trap` or `undefined` after it are shown or hidden together;
 - a visible `goto` jumps to it, or it is the failure after a label that stays
   visible;
-- its function is itself a runtime routine. The bodies of `__security_check_cookie`,
+- its function is itself a runtime routine: the bodies of `__security_check_cookie`,
   `__GSHandlerCheck*`, `__stack_chk_fail`, `_guard_check_icall`, `__chkstk`,
   `_except_handler4`, `ValidateLocalCookies`, `__SEH_prolog4_GS`, `_RTC_*` and similar
   are left alone;
